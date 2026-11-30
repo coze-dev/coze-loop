@@ -13,6 +13,7 @@ import (
 	"github.com/bytedance/gg/gmap"
 	"github.com/bytedance/gg/gptr"
 	usersession "github.com/coze-dev/coze-loop/backend/infra/middleware/session"
+	"github.com/coze-dev/coze-loop/backend/infra/redis"
 	"github.com/coze-dev/coze-loop/backend/kitex_gen/base"
 	"github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation"
 	domaincommon "github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation/domain/common"
@@ -39,12 +40,15 @@ import (
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/events"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/repo"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/service"
+	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/contexts"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/errno"
 	"github.com/coze-dev/coze-loop/backend/pkg/errorx"
 	"github.com/coze-dev/coze-loop/backend/pkg/json"
 	"github.com/coze-dev/coze-loop/backend/pkg/kitexutil"
 	"github.com/coze-dev/coze-loop/backend/pkg/logs"
 )
+
+const sandboxDebugTaskID = "sandbox_debug"
 
 type IEvalOpenAPIApplication = evaluation.EvalOpenAPIService
 
@@ -1301,14 +1305,15 @@ func (e *EvalOpenAPIApplication) ReportEvalTargetInvokeResult_(ctx context.Conte
 	logs.CtxInfo(ctx, "ReportEvalTargetInvokeResult receive req: %v", json.Jsonify(req))
 
 	actx, err := e.asyncRepo.GetEvalAsyncCtx(ctx, strconv.FormatInt(req.GetInvokeID(), 10))
-	if err != nil {
+	if err != nil && !redis.IsNilError(err) {
 		return nil, err
 	}
 
-	if actx == nil {
+	if err != nil || actx == nil {
 		logs.CtxWarn(ctx, "report target record, actx missing, invoke_id: %v, space_id: %v", req.GetInvokeID(), req.GetWorkspaceID())
-		return nil, errorx.New("eval async context not found, invoke_id: %v", req.GetInvokeID())
+		return nil, errorx.NewByCode(errno.ResourceNotFoundCode, errorx.WithExtraMsg(fmt.Sprintf("eval async context not found, invoke_id: %v", req.GetInvokeID())))
 	}
+	actx = actx.Clone()
 
 	// 调试场景（actx.Event == nil）：无论成功失败都 best-effort 销毁沙箱执行。
 	//
@@ -1329,42 +1334,61 @@ func (e *EvalOpenAPIApplication) ReportEvalTargetInvokeResult_(ctx context.Conte
 			if e.sandboxSchedulerAdapter == nil {
 				return
 			}
-			executeIDs := e.debugSandboxExecuteIDs(ctx, req.GetWorkspaceID(), req.GetInvokeID())
-			if _, derr := e.sandboxSchedulerAdapter.Destroy(ctx, &rpc.SandboxDestroyRequest{
-				TaskID:      "sandbox_debug",
-				DestroyType: rpc.SandboxDestroyTypeExecute,
-				ExecuteIDs:  executeIDs,
-				WorkspaceID: req.GetWorkspaceID(),
-			}); derr != nil {
-				logs.CtxWarn(ctx, "[SandboxDestroy] destroy sandbox debug execute fail, invoke_id=%d, execute_ids=%v, err=%v", req.GetInvokeID(), executeIDs, derr)
-			}
+			// 回调超时/取消后仍必须先从 record 读到 operator 回传的真实 execute 列表，再销毁；
+			// 只在 Destroy 内剥离取消会让这里的 GetRecordByID 先失败并退化为裸 invokeID，
+			// mac_vm_plus_ssh 的 ssh/orch/mac 三个 execution 仍会全部漏掉。
+			e.cleanupDebugSandboxExecutions(ctx, req.GetWorkspaceID(), req.GetInvokeID())
 		}()
 		logs.CtxInfo(ctx, "report target record (debug), record_id: %v, space_id: %v", req.GetInvokeID(), req.GetWorkspaceID())
 	} else {
 		logs.CtxInfo(ctx, "report target record, record_id: %v, space_id: %v, expt_id: %v, expt_run_id: %v, item_id: %v", req.GetInvokeID(), req.GetWorkspaceID(), actx.Event.ExptID, actx.Event.ExptRunID, actx.Event.EvalSetItemID)
 	}
+	var resumeEvent *entity.ExptItemEvalEvent
+	terminalRetry := false
+	if actx.Event != nil {
+		// Prepare the original source before the terminal write, so a read failure
+		// can be retried while ReportInvokeRecords still accepts this invocation.
+		record, err := e.targetSvc.GetRecordByID(contexts.WithCtxWriteDB(ctx), req.GetWorkspaceID(), req.GetInvokeID())
+		if err != nil {
+			return nil, err
+		}
+		if record == nil || record.ID != req.GetInvokeID() || record.TurnID < 0 {
+			return nil, errorx.New("target resume source unavailable, invoke_id: %v", req.GetInvokeID())
+		}
+		// A retry after an earlier callback already wrote a terminal result must
+		// still publish its resume source. ReportInvokeRecords rejects any record
+		// that is no longer AsyncInvoking, so re-issuing the write would return an
+		// error before the resume is published and strand the item until the
+		// zombie timeout. This is the target equivalent of the evaluator Conflict
+		// path: the result is not re-applied, the source identity is unchanged,
+		// and a duplicate resume event is dropped/reused by the item source guard.
+		terminalRetry = record.Status != nil && (*record.Status == entity.EvalTargetRunStatusSuccess || *record.Status == entity.EvalTargetRunStatusFail)
+		resumeEvent = actx.Event.CloneWithResumeSource("target", record.ID, record.TurnID)
+	}
 	outputData := target.ToInvokeOutputDataDO(req)
 	outputData.TimeConsumingMS = gptr.Of(time.Now().UnixMilli() - actx.AsyncUnixMS)
-	if err := e.targetSvc.ReportInvokeRecords(ctx, &entity.ReportTargetRecordParam{
-		SpaceID:                 req.GetWorkspaceID(),
-		RecordID:                req.GetInvokeID(),
-		OutputData:              outputData,
-		Status:                  target.ToTargetRunStatsDO(req.GetStatus()),
-		Session:                 actx.Session,
-		EnableExtractTrajectory: actx.EnableExtractTrajectory,
-		AsyncUnixMS:             actx.AsyncUnixMS,
-		// 沙箱 agent 评测对象加白:直接沿用上报方提供的错误文案,不再经过 ExptErrCtrl 归一化。
-		SkipErrMsgConvert: actx.Callee == sandboxAgentAsyncCallee,
-	}); err != nil {
-		return nil, err
+	if !terminalRetry {
+		if err := e.targetSvc.ReportInvokeRecords(ctx, &entity.ReportTargetRecordParam{
+			SpaceID:                 req.GetWorkspaceID(),
+			RecordID:                req.GetInvokeID(),
+			OutputData:              outputData,
+			Status:                  target.ToTargetRunStatsDO(req.GetStatus()),
+			Session:                 actx.Session,
+			EnableExtractTrajectory: actx.EnableExtractTrajectory,
+			AsyncUnixMS:             actx.AsyncUnixMS,
+			// 沙箱 agent 评测对象加白:直接沿用上报方提供的错误文案,不再经过 ExptErrCtrl 归一化。
+			SkipErrMsgConvert: actx.Callee == sandboxAgentAsyncCallee,
+		}); err != nil {
+			return nil, err
+		}
+
+		// 回调侧打点：evaluation_target_sandbox_agent.invoke_finished / invoke_duration
+		// 用 AsyncCtx.AsyncUnixMS 与当前时间差计算端到端异步耗时。仅对沙箱 agent 目标上报的调用生效。
+		e.emitSandboxAgentInvokeFinished(ctx, req, actx)
 	}
 
-	// 回调侧打点：evaluation_target_sandbox_agent.invoke_finished / invoke_duration
-	// 用 AsyncCtx.AsyncUnixMS 与当前时间差计算端到端异步耗时。仅对沙箱 agent 目标上报的调用生效。
-	e.emitSandboxAgentInvokeFinished(ctx, req, actx)
-
-	if actx.Event != nil {
-		if err := e.publisher.PublishExptRecordEvalEvent(ctx, actx.Event, gptr.Of(e.configer.GetTargetTrajectoryConf(ctx).GetExtractInterval(req.GetWorkspaceID())+time.Second*35),
+	if resumeEvent != nil {
+		if err := e.publisher.PublishExptRecordEvalEvent(ctx, resumeEvent, gptr.Of(e.configer.GetTargetTrajectoryConf(ctx).GetExtractInterval(req.GetWorkspaceID())+time.Second*35),
 			func(event *entity.ExptItemEvalEvent) {
 				event.AsyncReportTrigger = true
 			}); err != nil {
@@ -1434,6 +1458,43 @@ func (e *EvalOpenAPIApplication) debugSandboxExecuteIDs(ctx context.Context, spa
 		return fallback
 	}
 	return out
+}
+
+func (e *EvalOpenAPIApplication) cleanupDebugSandboxExecutions(ctx context.Context, spaceID, invokeID int64) {
+	cleanupCtx := context.WithoutCancel(ctx)
+	executeIDs := e.debugSandboxExecuteIDs(cleanupCtx, spaceID, invokeID)
+	e.destroyDebugSandboxExecutions(cleanupCtx, spaceID, invokeID, executeIDs)
+}
+
+// destroyDebugSandboxExecutions 按 execute 所属 task 分组销毁 Debug 资源。
+// mac_vm_plus_sandbox / mac_vm_plus_ssh 的 "-macvm" execution 属 sandbox_debug-macvm；
+// SSH 与 orchestrator execution 都属 sandbox_debug。Destroy 是 task 级接口，不能混发。
+func (e *EvalOpenAPIApplication) destroyDebugSandboxExecutions(ctx context.Context, spaceID, invokeID int64, executeIDs []string) {
+	if e == nil || e.sandboxSchedulerAdapter == nil || len(executeIDs) == 0 {
+		return
+	}
+	byTask := map[string][]string{}
+	for _, executeID := range executeIDs {
+		taskID := sandboxDebugTaskID
+		if strings.HasSuffix(executeID, sandboxMacVMTaskIDSuffix) {
+			taskID += sandboxMacVMTaskIDSuffix
+		} else if strings.HasSuffix(executeID, sandboxWindowsTaskIDSuffix) {
+			taskID += sandboxWindowsTaskIDSuffix
+		}
+		byTask[taskID] = append(byTask[taskID], executeID)
+	}
+	destroyCtx := context.WithoutCancel(ctx)
+	for taskID, ids := range byTask {
+		if _, err := e.sandboxSchedulerAdapter.Destroy(destroyCtx, &rpc.SandboxDestroyRequest{
+			TaskID:      taskID,
+			DestroyType: rpc.SandboxDestroyTypeExecute,
+			ExecuteIDs:  ids,
+			WorkspaceID: spaceID,
+		}); err != nil {
+			logs.CtxWarn(destroyCtx, "[SandboxDestroy] destroy sandbox debug execute fail, invoke_id=%d, task_id=%s, execute_ids=%v, err=%v",
+				invokeID, taskID, ids, err)
+		}
+	}
 }
 
 // emitSandboxAgentInvokeFinished 组装 tags 并上报 invoke_finished / invoke_duration.
@@ -1794,11 +1855,13 @@ func (e *EvalOpenAPIApplication) SubmitExperimentOApi(ctx context.Context, req *
 		TriggerType:             gptr.Of(openAPITriggerType(req.GetTriggerType())),
 		EnableExtractTrajectory: req.EnableExtractTrajectory,
 		Ext:                     req.GetExt(),
+		RunnerEnvs:              req.GetRunnerEnvs(),
 		// ★ 透传分流依据: OpenAPI 字符串枚举 → kitex enum, 供下游平台层统一以 source_type 分流。
 		EvalSetSourceType: gptr.Of(srcType),
 		// ★ 透传引用分组实验 id: 命中当前空间实验则复用其 group key(归入同一分组); 缺省则以实验 id 兜底。
 		RefGroupExperimentID: req.RefGroupExperimentID,
 		RunModeConfig:        runModeConfig,
+		VerificationConfig:   experiment_convertor.VerificationConfigOpenAPI2Domain(req.VerificationConfig),
 		// ★ 中心化调度特权参数：同上，透传后由下游按白名单裁决。
 		PriorityLevel:            req.PriorityLevel,
 		ExpectedQuotaConsumption: experiment_convertor.ExpectedQuotaConsumptionOpenAPI2Domain(req.ExpectedQuotaConsumption),
@@ -2043,7 +2106,13 @@ func (e *EvalOpenAPIApplication) ListExperimentsOApi(ctx context.Context, req *o
 
 	outExpts := make([]*experiment.Experiment, 0, len(resp.GetExperiments()))
 	for _, ex := range resp.GetExperiments() {
-		outExpts = append(outExpts, experiment_convertor.DomainExperimentDTO2OpenAPI(ex))
+		out := experiment_convertor.DomainExperimentDTO2OpenAPI(ex)
+		if out != nil {
+			// runner_envs values are credentials. Collection endpoints never return
+			// this field; only submit/detail may expose its masked shape.
+			out.RunnerEnvs = nil
+		}
+		outExpts = append(outExpts, out)
 	}
 
 	var total *int64
@@ -2107,7 +2176,13 @@ func (e *EvalOpenAPIApplication) GetExperimentIDsByGroupOApi(ctx context.Context
 	// 跨两套 Experiment 模型（domain / domain_openapi）枚举编号刻意不同，只能过既有转换函数，禁止手写字段赋值。
 	outExpts := make([]*experiment.Experiment, 0, len(resp.GetExperiments()))
 	for _, ex := range resp.GetExperiments() {
-		outExpts = append(outExpts, experiment_convertor.DomainExperimentDTO2OpenAPI(ex))
+		out := experiment_convertor.DomainExperimentDTO2OpenAPI(ex)
+		if out != nil {
+			// runner_envs values are credentials. Collection endpoints never return
+			// this field; only submit/detail may expose its masked shape.
+			out.RunnerEnvs = nil
+		}
+		outExpts = append(outExpts, out)
 	}
 
 	var total *int64
@@ -2307,11 +2382,12 @@ func (e *EvalOpenAPIApplication) RetryExperimentOApi(ctx context.Context, req *o
 	}
 
 	retryReq := &exptpb.RetryExperimentRequest{
-		RetryMode:   domain_expt.ExptRetryModePtr(retryMode),
-		WorkspaceID: req.WorkspaceID,
-		ExptID:      req.ExperimentID,
-		ItemIds:     req.ItemIds,
-		Ext:         req.Ext,
+		RetryMode:     domain_expt.ExptRetryModePtr(retryMode),
+		WorkspaceID:   req.WorkspaceID,
+		ExptID:        req.ExperimentID,
+		ItemIds:       req.ItemIds,
+		ExpectedRunID: req.ExpectedRunID,
+		Ext:           req.Ext,
 	}
 
 	resp, err := e.experimentApp.RetryExperiment(ctx, retryReq)
@@ -2319,9 +2395,19 @@ func (e *EvalOpenAPIApplication) RetryExperimentOApi(ctx context.Context, req *o
 		return nil, err
 	}
 
+	// New-run responses have no per-item receipt; keep the field an explicit empty list
+	// so both branches serialize the same shape instead of null.
+	rejected := make([]*experiment.RetryRejectedItem, 0, len(resp.RejectedItems))
+	for _, item := range resp.RejectedItems {
+		rejected = append(rejected, &experiment.RetryRejectedItem{ItemID: item.ItemID, Reason: item.Reason})
+	}
+
 	return &openapi.RetryExperimentOApiResponse{
 		Data: &openapi.RetryExperimentOpenAPIData{
-			RunID: resp.RunID,
+			RunID:         resp.RunID,
+			AcceptedCount: resp.AcceptedCount,
+			RejectedItems: rejected,
+			SnapshotAtMs:  resp.SnapshotAtMs,
 		},
 	}, nil
 }
@@ -3710,8 +3796,8 @@ func (e *EvalOpenAPIApplication) ReportEvaluatorInvokeResult_(ctx context.Contex
 		return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("status must be SUCCESS or FAILED"))
 	}
 	if req.GetStatus() == spi.InvokeEvaluatorRunStatus_SUCCESS {
-		if req.Output == nil || req.Output.EvaluatorResult_ == nil || req.Output.EvaluatorResult_.Score == nil {
-			return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("evaluator_result.score is required for SUCCESS"))
+		if req.Output == nil || req.Output.EvaluatorResult_ == nil {
+			return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("evaluator_result is required for SUCCESS"))
 		}
 	}
 	if req.GetStatus() == spi.InvokeEvaluatorRunStatus_FAILED {
@@ -3739,6 +3825,7 @@ func (e *EvalOpenAPIApplication) ReportEvaluatorInvokeResult_(ctx context.Contex
 		logs.CtxWarn(ctx, "[ExptTurnEval] report evaluator record, actx missing, invoke_id: %v, space_id: %v", req.GetInvokeID(), req.GetWorkspaceID())
 		return nil, errorx.New("eval async context not found, invoke_id: %v", req.GetInvokeID())
 	}
+	actx = actx.Clone()
 
 	logs.CtxInfo(ctx, "[ExptTurnEval] report evaluator record, invoke_id: %v, evaluator_version_id: %v, space_id: %v, expt_id: %v, expt_run_id: %v, item_id: %v， status: %v",
 		req.GetInvokeID(), actx.EvaluatorVersionID, req.GetWorkspaceID(), actx.Event.GetExptID(), actx.Event.GetExptRunID(), actx.Event.GetEvalSetItemID(), req.GetStatus())
@@ -3755,31 +3842,49 @@ func (e *EvalOpenAPIApplication) ReportEvaluatorInvokeResult_(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	if outcome == entity.ReportEvaluatorResultConflict {
-		return &openapi.ReportEvaluatorInvokeResultResponse{BaseResp: base.NewBaseResp()}, nil
-	}
+	// A Conflict is not a dead end: the record may already be terminal because an
+	// earlier Applied attempt succeeded but failed to publish its resume event (or
+	// the provider timed out after the publish). The provider then retries with a
+	// different terminal status and lands here. Returning success immediately would
+	// strand the item in Processing until the zombie timeout, so fall through to the
+	// same resume path. It re-derives the source from the stored record (identity
+	// checks unchanged), never re-applies a result and never re-dispatches the
+	// provider callback; a duplicate resume event is dropped by the item source
+	// guard and reuses existing turn refs instead of re-running target/evaluator.
 	var resumeErr error
 	if actx.Event != nil {
+		// Refresh readiness alone; source and notification settings stay frozen.
 		if !actx.ResumeReady {
 			latestCtx, ctxErr := e.asyncRepo.GetEvalAsyncCtxStrong(ctx, asyncCtxKey)
 			if ctxErr != nil {
-				return nil, ctxErr
-			}
-			if latestCtx != nil {
-				actx = latestCtx
+				resumeErr = ctxErr
+			} else if latestCtx != nil {
+				actx.ResumeReady = latestCtx.ResumeReady
 			}
 		}
-		if !actx.ResumeReady {
+		if resumeErr == nil && !actx.ResumeReady {
 			resumeErr = errorx.New("evaluator resume is not ready, invoke_id: %v", req.GetInvokeID())
-		} else {
-			if err := e.publisher.PublishExptRecordEvalEvent(ctx, actx.Event, gptr.Of(time.Second*3), func(event *entity.ExptItemEvalEvent) {
-				event.AsyncEvaluatorReportTrigger = true
-			}); err != nil {
-				return nil, err
+		}
+		if resumeErr == nil {
+			record, err := e.evaluatorRecordService.GetEvaluatorRecord(contexts.WithCtxWriteDB(ctx), req.GetInvokeID(), false)
+			if err != nil {
+				resumeErr = err
+			} else if record == nil || record.ID != req.GetInvokeID() || record.TurnID < 0 {
+				resumeErr = errorx.New("evaluator resume source unavailable, invoke_id: %v", req.GetInvokeID())
+			} else if record.Status == entity.EvaluatorRunStatusAsyncInvoking {
+				resumeErr = errorx.New("evaluator record is still invoking, invoke_id: %v", req.GetInvokeID())
+			} else {
+				event := actx.Event.CloneWithResumeSource("evaluator", record.ID, record.TurnID)
+				resumeErr = e.publisher.PublishExptRecordEvalEvent(ctx, event, gptr.Of(time.Second*3), func(event *entity.ExptItemEvalEvent) {
+					event.AsyncEvaluatorReportTrigger = true
+				})
 			}
 		}
 	}
 
+	// An Applied result only occurs once; deliver its best-effort notification
+	// before returning a recovery error that the provider may retry as Duplicate
+	// or Conflict.
 	if outcome == entity.ReportEvaluatorResultApplied && actx.CallbackURL != "" {
 		payload := &openapi.EvaluatorCallbackPayloadOApi{
 			InvokeID:           gptr.Of(req.GetInvokeID()),
@@ -3802,6 +3907,27 @@ func (e *EvalOpenAPIApplication) ReportEvaluatorInvokeResult_(ctx context.Contex
 	}
 
 	return &openapi.ReportEvaluatorInvokeResultResponse{BaseResp: base.NewBaseResp()}, nil
+}
+
+// sandboxTenantForAsyncDebug 是 Debug 入口（AsyncDebugEvalTargetOApi）的租户推导。
+func sandboxTenantForAsyncDebug(mode entity.SandboxCountMode) rpc.SandboxTenant {
+	switch mode {
+	case entity.SandboxCountModeDual:
+		// 双沙箱 debug 走**旧链路租户**: 本入口是评测对象级调试, 请求里没有实验、
+		// 也没有 run_mode_config, 无从判断新旧链路 (见 entity.IsNewRunModeLink)。
+		// 新链路租户只由实验提交/重试链路按 run_mode 推导, 见 experiment_app.go
+		// dualSandboxTenantByRunMode。
+		return rpc.SandboxTenantFornaxTraeEvalDualSandbox
+	case entity.SandboxCountModeMacVMPlusSandbox, entity.SandboxCountModeArmMacVMPlusSandbox, entity.SandboxCountModeMacVMPlusSSH:
+		return rpc.SandboxTenantFornaxEvalGeneralGUI
+	case entity.SandboxCountModeWindowsPlusSandbox:
+		return rpc.SandboxTenantFornaxEvalGeneral
+	case entity.SandboxCountModeShared:
+		// 共享沙箱走通用评测租户, 与实验链路一致 —— 它用的是同一套 runtime 编排,
+		// 不存在 Dual 那种新旧两条实现并存的问题, 所以这里不需要像 Dual 那样回落旧租户。
+		return rpc.SandboxTenantFornaxEvalGeneral
+	}
+	return rpc.SandboxTenantDefault
 }
 
 func (e *EvalOpenAPIApplication) AsyncDebugEvalTargetOApi(ctx context.Context, req *openapi.AsyncDebugEvalTargetOApiRequest) (r *openapi.AsyncDebugEvalTargetOApiResponse, err error) {
@@ -3857,6 +3983,9 @@ func (e *EvalOpenAPIApplication) AsyncDebugEvalTargetOApi(ctx context.Context, r
 		if err != nil {
 			return nil, err
 		}
+		if record == nil {
+			return nil, errorx.NewByCode(errno.CommonInternalErrorCode, errorx.WithExtraMsg("async debug eval target returned nil record"))
+		}
 
 		if err := e.asyncRepo.SetEvalAsyncCtx(ctx, strconv.FormatInt(record.ID, 10), &entity.EvalAsyncCtx{
 			RecordID:    record.ID,
@@ -3875,21 +4004,12 @@ func (e *EvalOpenAPIApplication) AsyncDebugEvalTargetOApi(ctx context.Context, r
 		}, nil
 	case openapiEvalTarget.EvalTargetTypeSandboxAgent:
 		if e.sandboxSchedulerAdapter != nil {
-			tenant := rpc.SandboxTenantDefault
-			if agent := req.GetSandboxAgent(); agent != nil &&
-				entity.ResolveSandboxCountMode(entity.SandboxCountMode(agent.GetSandboxCountMode())) == entity.SandboxCountModeDual {
-				// 双沙箱 debug 走**旧链路租户**: 本入口是评测对象级调试, 请求里没有实验、
-				// 也没有 run_mode_config, 无从判断新旧链路 (见 entity.IsNewRunModeLink)。
-				// 新链路租户只由实验提交/重试链路按 run_mode 推导, 见 experiment_app.go
-				// dualSandboxTenantByRunMode。
-				tenant = rpc.SandboxTenantFornaxTraeEvalDualSandbox
+			mode := entity.SandboxCountModeSingle
+			if agent := req.GetSandboxAgent(); agent != nil {
+				mode = entity.ResolveSandboxCountMode(entity.SandboxCountMode(agent.GetSandboxCountMode()))
 			}
-			if _, initErr := e.sandboxSchedulerAdapter.Init(ctx, &rpc.SandboxInitRequest{
-				TaskID:      "sandbox_debug",
-				Concurrency: 50,
-				WorkspaceID: req.GetWorkspaceID(),
-				Tenant:      tenant,
-			}); initErr != nil {
+			if initErr := initSandboxTasksByTaskID(ctx, e.sandboxSchedulerAdapter, "debug target", sandboxDebugTaskID,
+				sandboxTaskConcurrency{mode: mode, sandbox: 50, macVM: 50}, req.GetWorkspaceID(), sandboxTenantForAsyncDebug(mode)); initErr != nil {
 				return nil, errorx.Wrapf(initErr, "init sandbox debug task fail")
 			}
 		}
@@ -3915,6 +4035,9 @@ func (e *EvalOpenAPIApplication) AsyncDebugEvalTargetOApi(ctx context.Context, r
 		})
 		if err != nil {
 			return nil, err
+		}
+		if record == nil {
+			return nil, errorx.NewByCode(errno.CommonInternalErrorCode, errorx.WithExtraMsg("async debug eval target returned nil record"))
 		}
 
 		if err := e.asyncRepo.SetEvalAsyncCtx(ctx, strconv.FormatInt(record.ID, 10), &entity.EvalAsyncCtx{
@@ -4158,6 +4281,17 @@ func (e *EvalOpenAPIApplication) UpdateExptRunConfOApi(ctx context.Context, req 
 		Session:                  session,
 	}); err != nil {
 		return nil, err
+	}
+
+	// 与内部面 UpdateExptRunConf 共用同一套 task 拓扑计算。OpenAPI 的 GetDetail 已填充
+	// Target，因此 mac_vm_plus_ssh 可以直接按基础 sandbox task=ssh+orch 两份、
+	// -macvm task=一份重置配额；不能按 GUI tenant 整体翻倍，否则会错误放大 Mac VM 名额。
+	// 与内部面保持一致：DB 更新已经成功后，re-Init 失败只告警，不让调用方误以为配置未落库。
+	if itemConcurNum != nil {
+		if initErr := reinitSandboxTaskForExperiment(ctx, "update run conf openapi", do, itemConcurNum, req.GetWorkspaceID(), e.targetSvc, e.sandboxSchedulerAdapter); initErr != nil {
+			logs.CtxWarn(ctx, "update run conf openapi: re-init sandbox task fail, sandbox quota still at the old value, expt_id=%d, item_concur_num=%d, err=%v",
+				req.GetExperimentID(), gptr.Indirect(itemConcurNum), initErr)
+		}
 	}
 
 	return &openapi.UpdateExptRunConfOApiResponse{}, nil

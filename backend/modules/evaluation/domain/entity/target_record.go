@@ -4,6 +4,7 @@
 package entity
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -168,7 +169,11 @@ const (
 )
 
 type ExecuteTargetCtx struct {
-	ExperimentID *int64
+	// PrepareAsyncContext must register callback routing before sandbox allocation.
+	PrepareAsyncContext func(context.Context, int64, string) error `json:"-"`
+
+	VerificationConfig *VerificationConfig
+	ExperimentID       *int64
 	// 实验执行ID
 	ExperimentRunID *int64
 	// 评测集数据项ID
@@ -192,6 +197,11 @@ type ExecuteTargetCtx struct {
 	// 两个口径必须并存, 所以另开一个字段, 不要去改那个 spaceID 形参: 它还同时决定
 	// 沙箱 workspace、record 落库/读取空间、空间 AK/SK 与 TCC 空间级配置。
 	ExptSpaceID int64
+	// ExptCreatedBy is the persisted experiment creator, independent of the async caller.
+	ExptCreatedBy string
+	// RunnerEnvs is the encrypted experiment snapshot; Resolved distinguishes an empty snapshot from a missing propagation.
+	RunnerEnvs         map[string]string `json:"-"`
+	RunnerEnvsResolved bool              `json:"-"`
 }
 
 type TargetTrajectoryConf struct {

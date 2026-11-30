@@ -5,7 +5,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/events"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/repo"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/contexts"
+	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/errno"
 	"github.com/coze-dev/coze-loop/backend/pkg/errorx"
 	"github.com/coze-dev/coze-loop/backend/pkg/json"
 	"github.com/coze-dev/coze-loop/backend/pkg/lang/conv"
@@ -30,7 +33,6 @@ import (
 )
 
 // emptyEvaluatorResultIDsJSONForRunLogUpdate 返回写入 expt_turn_result_run_log.evaluator_result_ids 的空 JSON。
-// GORM Updates(map) 会忽略值为 nil 的键，传 nil 无法清空 blob 列，旧 EvalVerIDToResID 会残留。
 func emptyEvaluatorResultIDsJSONForRunLogUpdate() []byte {
 	b, _ := (&entity.EvaluatorResults{EvalVerIDToResID: map[int64]int64{}}).Serialize()
 	return b
@@ -114,6 +116,7 @@ type DefaultSchedulerModeFactory struct {
 	templateManager          IExptTemplateManager
 	exptRunLogRepo           repo.IExptRunLogRepo
 	mutex                    lock.ILocker
+	evalTargetService        IEvalTargetService
 	sandboxAgentNotifier     ISandboxAgentNotifier // 沙箱 agent 通知器,传递给三种重试执行器
 }
 
@@ -126,7 +129,10 @@ func (f *DefaultSchedulerModeFactory) NewSchedulerMode(
 	case entity.EvaluationModeTrialRun:
 		return NewExptTrialRunMode(f.manager, f.exptItemResultRepo, f.exptStatsRepo, f.exptTurnResultRepo, f.idgenerator, f.evaluationSetItemService, f.exptRepo, f.idem, f.configer, f.publisher, f.evaluatorRecordService, f.resultSvc, f.templateManager, f.exptItemRefRepo), nil
 	case entity.EvaluationModeFailRetry:
-		return NewExptFailRetryMode(f.manager, f.exptItemResultRepo, f.exptStatsRepo, f.exptTurnResultRepo, f.idgenerator, f.exptRepo, f.idem, f.configer, f.publisher, f.evaluatorRecordService, f.templateManager, f.resultSvc), nil
+		exec := NewExptFailRetryMode(f.manager, f.exptItemResultRepo, f.exptStatsRepo, f.exptTurnResultRepo, f.idgenerator, f.exptRepo, f.idem, f.configer, f.publisher, f.evaluatorRecordService, f.templateManager, f.resultSvc)
+		exec.exptItemRefRepo = f.exptItemRefRepo
+		exec.evalTargetService = f.evalTargetService
+		return exec, nil
 	case entity.EvaluationModeAppend:
 		return NewExptAppendMode(f.manager, f.exptItemResultRepo, f.exptStatsRepo, f.exptTurnResultRepo, f.idgenerator, f.evaluationSetItemService, f.exptRepo, f.idem, f.configer, f.publisher, f.evaluatorRecordService, f.templateManager, f.mutex), nil
 	case entity.EvaluationModeRetryAll:
@@ -726,7 +732,7 @@ func (e *ExptSubmitExec) ScanEvalItems(ctx context.Context, event *entity.ExptSc
 
 func (e *ExptSubmitExec) ExptEnd(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, toSubmit, incomplete int) (nextTick bool, err error) {
 	if toSubmit == 0 && incomplete == 0 {
-		base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService)
+		base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService, e.resultSvc)
 		pending, err := base.hasPendingAfterRescan(ctx, event)
 		if err != nil {
 			return false, err
@@ -760,11 +766,13 @@ type ExptFailRetryExec struct {
 	exptStatsRepo          repo.IExptStatsRepo
 	idgenerator            idgen.IIDGenerator
 	exptRepo               repo.IExperimentRepo
+	exptItemRefRepo        repo.IExptItemRefRepo
 	idem                   idem.IdempotentService
 	configer               component.IConfiger
 	publisher              events.ExptEventPublisher
 	evaluatorRecordService EvaluatorRecordService
 	templateManager        IExptTemplateManager
+	evalTargetService      IEvalTargetService
 	resultSvc              ExptResultService // 重试 reset 后主动刷 CK expt_turn_result_filter,避免加速器读到旧终态
 }
 
@@ -801,6 +809,172 @@ func NewExptFailRetryMode(
 	return exec
 }
 
+var errRetryStartDependencyFailure = errors.New("retry start dependency failure")
+
+type failRetryPagePlan struct {
+	itemIDs                []int64
+	itemRunLogs            []*entity.ExptItemResultRunLog
+	preserveTargetTurns    []*entity.ItemTurnID
+	restoreTurnsByTargetID map[int64][]*entity.ItemTurnID
+	clearTargetTurns       []*entity.ItemTurnID
+}
+
+func (e *ExptFailRetryExec) retryStartDependencyError(ctx context.Context, event *entity.ExptScheduleEvent, dependency string, err error) error {
+	logs.CtxError(ctx, "[ExptFailRetryExec] retry start dependency failed, dependency=%s, expt_id=%v, expt_run_id=%v, err=%v", dependency, event.ExptID, event.ExptRunID, err)
+	return fmt.Errorf("%w: dependency=%s: %w", errRetryStartDependencyFailure, dependency, err)
+}
+
+func sortedInt64Set(values map[int64]struct{}) []int64 {
+	result := make([]int64, 0, len(values))
+	for value := range values {
+		result = append(result, value)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	return result
+}
+
+func (e *ExptFailRetryExec) buildPagePlan(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, turnResults []*entity.ExptTurnResult) (*failRetryPagePlan, error) {
+	itemIDSet := make(map[int64]struct{})
+	itemVersionIDs := make(map[int64]int64)
+	for _, tr := range turnResults {
+		if tr == nil {
+			continue
+		}
+		itemIDSet[tr.ItemID] = struct{}{}
+		itemVersionIDs[tr.ItemID] = tr.ItemVersionID
+	}
+	itemIDs := sortedInt64Set(itemIDSet)
+
+	currentRunCtx := contexts.WithCtxWriteDB(ctx)
+	currentTurnRunLogs, err := e.exptTurnResultRepo.MGetItemTurnRunLogs(currentRunCtx, event.ExptID, event.ExptRunID, itemIDs, event.SpaceID)
+	if err != nil {
+		return nil, e.retryStartDependencyError(ctx, event, "expt_turn_result_run_log", err)
+	}
+	type itemTurnKey struct {
+		itemID int64
+		turnID int64
+	}
+	currentTurnRunLogByItemTurn := make(map[itemTurnKey]*entity.ExptTurnResultRunLog, len(currentTurnRunLogs))
+	for _, runLog := range currentTurnRunLogs {
+		if runLog != nil {
+			currentTurnRunLogByItemTurn[itemTurnKey{itemID: runLog.ItemID, turnID: runLog.TurnID}] = runLog
+		}
+	}
+	targetRequired := !shouldSkipTargetNode(expt)
+	targetSpaceByItem := make(map[int64]int64, len(itemIDs))
+	if targetRequired {
+		if expt.EvalSetSourceType == entity.ExptEvalSetSourceType_MultiSetConfig {
+			if e.exptItemRefRepo == nil {
+				return nil, e.retryStartDependencyError(ctx, event, "expt_item_ref", errors.New("repo is nil"))
+			}
+			refs, err := e.exptItemRefRepo.MGetByExptIDAndItemIDs(ctx, event.SpaceID, event.ExptID, itemIDs)
+			if err != nil {
+				return nil, e.retryStartDependencyError(ctx, event, "expt_item_ref", err)
+			}
+			refByItem := make(map[int64]*entity.ExptItemRef, len(refs))
+			for _, ref := range refs {
+				if ref != nil {
+					refByItem[ref.ItemID] = ref
+				}
+			}
+			for _, itemID := range itemIDs {
+				ref := refByItem[itemID]
+				targetSourceSpaceID := expt.TargetSpaceID
+				if ref != nil && ref.ItemConfig != nil && ref.ItemConfig.TargetSourceSpaceID > 0 {
+					targetSourceSpaceID = ref.ItemConfig.TargetSourceSpaceID
+				} else if ref == nil || ref.ItemConfig == nil {
+					logs.CtxWarn(ctx, "[ExptFailRetryExec] item config missing, fallback to experiment target space, expt_id=%v, expt_run_id=%v, item_id=%v", event.ExptID, event.ExptRunID, itemID)
+				}
+				targetSpaceByItem[itemID] = resolveLoadSpaceID(event.SpaceID, targetSourceSpaceID)
+			}
+		} else {
+			targetSpaceID := resolveLoadSpaceID(event.SpaceID, expt.TargetSpaceID)
+			for _, itemID := range itemIDs {
+				targetSpaceByItem[itemID] = targetSpaceID
+			}
+		}
+	}
+
+	type targetRecordKey struct {
+		spaceID  int64
+		recordID int64
+	}
+	targetIDsBySpace := make(map[int64]map[int64]struct{})
+	for _, tr := range turnResults {
+		if tr == nil || !targetRequired {
+			continue
+		}
+		targetResultID := tr.TargetResultID
+		if currentRunLog := currentTurnRunLogByItemTurn[itemTurnKey{itemID: tr.ItemID, turnID: tr.TurnID}]; currentRunLog != nil && currentRunLog.TargetResultID > 0 {
+			targetResultID = currentRunLog.TargetResultID
+		}
+		if targetResultID <= 0 {
+			continue
+		}
+		spaceID := targetSpaceByItem[tr.ItemID]
+		if targetIDsBySpace[spaceID] == nil {
+			targetIDsBySpace[spaceID] = make(map[int64]struct{})
+		}
+		targetIDsBySpace[spaceID][targetResultID] = struct{}{}
+	}
+	targetSuccess := make(map[targetRecordKey]bool)
+	if len(targetIDsBySpace) > 0 && e.evalTargetService == nil {
+		return nil, e.retryStartDependencyError(ctx, event, "eval_target_service", errors.New("service is nil"))
+	}
+	for targetSpaceID, recordIDSet := range targetIDsBySpace {
+		recordIDs := sortedInt64Set(recordIDSet)
+		records, err := e.evalTargetService.BatchGetRecordByIDs(currentRunCtx, targetSpaceID, recordIDs)
+		if err != nil {
+			return nil, e.retryStartDependencyError(ctx, event, "eval_target_record", err)
+		}
+		for _, record := range records {
+			if record != nil && gptr.Indirect(record.Status) == entity.EvalTargetRunStatusSuccess {
+				targetSuccess[targetRecordKey{spaceID: targetSpaceID, recordID: record.ID}] = true
+			}
+		}
+	}
+
+	ids, err := e.idgenerator.GenMultiIDs(ctx, len(itemIDs))
+	if err != nil {
+		return nil, err
+	}
+	plan := &failRetryPagePlan{
+		itemIDs:                itemIDs,
+		itemRunLogs:            make([]*entity.ExptItemResultRunLog, 0, len(itemIDs)),
+		preserveTargetTurns:    make([]*entity.ItemTurnID, 0, len(turnResults)),
+		restoreTurnsByTargetID: make(map[int64][]*entity.ItemTurnID),
+		clearTargetTurns:       make([]*entity.ItemTurnID, 0, len(turnResults)),
+	}
+	for idx, itemID := range itemIDs {
+		plan.itemRunLogs = append(plan.itemRunLogs, &entity.ExptItemResultRunLog{
+			ID: ids[idx], SpaceID: event.SpaceID, ExptID: event.ExptID, ExptRunID: event.ExptRunID,
+			ItemID: itemID, ItemVersionID: itemVersionIDs[itemID], Status: int32(entity.ItemRunState_Queueing),
+		})
+	}
+	for _, tr := range turnResults {
+		if tr == nil {
+			continue
+		}
+		itemTurnID := &entity.ItemTurnID{ItemID: tr.ItemID, TurnID: tr.TurnID}
+		targetResultID := tr.TargetResultID
+		restoredFromCurrentRun := false
+		if currentRunLog := currentTurnRunLogByItemTurn[itemTurnKey{itemID: tr.ItemID, turnID: tr.TurnID}]; currentRunLog != nil && currentRunLog.TargetResultID > 0 {
+			targetResultID = currentRunLog.TargetResultID
+			restoredFromCurrentRun = targetResultID != tr.TargetResultID
+		}
+		if targetRequired && targetResultID > 0 && targetSuccess[targetRecordKey{spaceID: targetSpaceByItem[tr.ItemID], recordID: targetResultID}] {
+			if restoredFromCurrentRun {
+				plan.restoreTurnsByTargetID[targetResultID] = append(plan.restoreTurnsByTargetID[targetResultID], itemTurnID)
+			} else {
+				plan.preserveTargetTurns = append(plan.preserveTargetTurns, itemTurnID)
+			}
+		} else {
+			plan.clearTargetTurns = append(plan.clearTargetTurns, itemTurnID)
+		}
+	}
+	return plan, nil
+}
+
 func (e *ExptFailRetryExec) Mode() entity.ExptRunMode {
 	return entity.EvaluationModeFailRetry
 }
@@ -827,7 +1001,7 @@ func (e *ExptFailRetryExec) ExptStart(ctx context.Context, event *entity.ExptSch
 	for i := 0; i < maxLoop; i++ {
 		logs.CtxInfo(ctx, "ExptFailRetryExec.ExptStart scan unsucess item result, expt_id: %v, expt_run_id: %v, cursor: %v, limit: %v", event.ExptID, event.ExptRunID, cursor, limit)
 
-		turnResults, ncursor, err := e.exptTurnResultRepo.ScanTurnResults(ctx, event.ExptID, status, cursor, limit, event.SpaceID)
+		turnResults, ncursor, err := e.exptTurnResultRepo.ScanTurnResults(contexts.WithCtxWriteDB(ctx), event.ExptID, status, cursor, limit, event.SpaceID)
 		if err != nil {
 			return err
 		}
@@ -838,68 +1012,56 @@ func (e *ExptFailRetryExec) ExptStart(ctx context.Context, event *entity.ExptSch
 			break
 		}
 
-		itemIDs := make(map[int64]bool)
-		itemVersionIDs := make(map[int64]int64) // itemID → item 版本 (同 item 各 turn 共享), 平移到重试 run_log
-		itemTurnIDs := make([]*entity.ItemTurnID, 0, len(turnResults))
-		for _, tr := range turnResults {
-			itemIDs[tr.ItemID] = true
-			itemVersionIDs[tr.ItemID] = tr.ItemVersionID
-			itemTurnIDs = append(itemTurnIDs, &entity.ItemTurnID{
-				ItemID: tr.ItemID,
-				TurnID: tr.TurnID,
-			})
-		}
-
-		ids, err := e.idgenerator.GenMultiIDs(ctx, len(turnResults))
+		plan, err := e.buildPagePlan(ctx, event, expt, turnResults)
 		if err != nil {
 			return err
 		}
 
-		idIdx := 0
-		itemRunLogs := make([]*entity.ExptItemResultRunLog, 0, len(itemIDs))
-		for itemID := range itemIDs {
-			itemRunLogs = append(itemRunLogs, &entity.ExptItemResultRunLog{
-				ID:            ids[idIdx],
-				SpaceID:       event.SpaceID,
-				ExptID:        event.ExptID,
-				ExptRunID:     event.ExptRunID,
-				ItemID:        itemID,
-				ItemVersionID: itemVersionIDs[itemID], // 平移已落库的 item 版本, 供重试后单行执行按版本取数
-				Status:        int32(entity.ItemRunState_Queueing),
-			})
-			idIdx++
+		if err := e.exptItemResultRepo.BatchCreateNXRunLogs(ctx, plan.itemRunLogs); err != nil {
+			return err
 		}
 
-		if err := e.exptItemResultRepo.UpdateItemsResult(ctx, event.SpaceID, event.ExptID, maps.ToSlice(itemIDs, func(k int64, v bool) int64 { return k }), map[string]any{
+		if err := updateNewRunItemResults(ctx, e.manager, e.exptItemResultRepo, event, plan.itemIDs, map[string]any{
+			"err_msg":     nil,
 			"status":      int32(entity.ItemRunState_Queueing),
 			"expt_run_id": event.ExptRunID,
 		}); err != nil {
 			return err
 		}
 
-		// 重试后 expt_turn_result 必须同时清 target_result_id 并跟随到新的 expt_run_id：
-		// 否则 batch_get 兜底按 tr.ExptRunID 分组去 turn_run_log 找不到新 run 的 target_result_id，
-		// 异步 target 阶段 eval_target_record 无法出现在结果里 (残留旧记录 / 空)。
-		if err := e.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, itemTurnIDs, event.SpaceID, map[string]any{
-			"status":           int32(entity.TurnRunState_Queueing),
-			"target_result_id": int64(0),
-			"expt_run_id":      event.ExptRunID,
-		}); err != nil {
-			return err
+		if len(plan.preserveTargetTurns) > 0 {
+			if err := e.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, plan.preserveTargetTurns, event.SpaceID, map[string]any{
+				"err_msg":     nil,
+				"status":      int32(entity.TurnRunState_Queueing),
+				"expt_run_id": event.ExptRunID,
+			}); err != nil {
+				return err
+			}
 		}
-
-		if err := clearExptTurnRunLogResultRefsOnItems(ctx, e.exptTurnResultRepo, event.SpaceID, event.ExptID, event.ExptRunID, maps.ToSlice(itemIDs, func(k int64, v bool) int64 { return k })); err != nil {
-			return err
+		for targetResultID, turns := range plan.restoreTurnsByTargetID {
+			if err := e.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, turns, event.SpaceID, map[string]any{
+				"err_msg":          nil,
+				"status":           int32(entity.TurnRunState_Queueing),
+				"expt_run_id":      event.ExptRunID,
+				"target_result_id": targetResultID,
+			}); err != nil {
+				return err
+			}
 		}
-
-		if err := e.exptItemResultRepo.BatchCreateNXRunLogs(ctx, itemRunLogs); err != nil {
-			return err
+		if len(plan.clearTargetTurns) > 0 {
+			if err := e.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, plan.clearTargetTurns, event.SpaceID, map[string]any{
+				"err_msg":          nil,
+				"status":           int32(entity.TurnRunState_Queueing),
+				"target_result_id": int64(0),
+				"expt_run_id":      event.ExptRunID,
+			}); err != nil {
+				return err
+			}
 		}
 
 		// reset 后主动刷 CK expt_turn_result_filter,避免加速器读到重试前的旧终态 (Fail/Terminal)
 		if e.resultSvc != nil {
-			pageItemIDs := maps.ToSlice(itemIDs, func(k int64, v bool) int64 { return k })
-			if ferr := e.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, pageItemIDs); ferr != nil {
+			if ferr := e.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, plan.itemIDs); ferr != nil {
 				logs.CtxError(ctx, "ExptFailRetryExec.ExptStart UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, ferr)
 			}
 		}
@@ -970,7 +1132,7 @@ func (e *ExptFailRetryExec) ScanEvalItems(ctx context.Context, event *entity.Exp
 
 func (e *ExptFailRetryExec) ExptEnd(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, toSubmit, incomplete int) (nextTick bool, err error) {
 	if toSubmit == 0 && incomplete == 0 {
-		base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService)
+		base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService, e.resultSvc)
 		pending, err := base.hasPendingAfterRescan(ctx, event)
 		if err != nil {
 			return false, err
@@ -1192,6 +1354,7 @@ func (e *ExptAppendExec) PublishResult(ctx context.Context, turnEvaluatorRefs []
 }
 
 type exptBaseExec struct {
+	resultSvc              ExptResultService
 	Manager                IExptManager
 	idem                   idem.IdempotentService
 	configer               component.IConfiger
@@ -1207,8 +1370,9 @@ func newExptBaseExec(
 	exptItemResultRepo repo.IExptItemResultRepo,
 	publisher events.ExptEventPublisher,
 	evaluatorRecordService EvaluatorRecordService,
+	resultSvc ...ExptResultService,
 ) *exptBaseExec {
-	return &exptBaseExec{
+	base := &exptBaseExec{
 		Manager:                manager,
 		idem:                   idem,
 		configer:               configer,
@@ -1216,25 +1380,62 @@ func newExptBaseExec(
 		evaluatorRecordService: evaluatorRecordService,
 		publisher:              publisher,
 	}
+	if len(resultSvc) > 0 {
+		base.resultSvc = resultSvc[0]
+	}
+	return base
 }
 
 func (e *exptBaseExec) ScanEvalItems(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment) (toSubmit, incomplete, complete []*entity.ExptEvalItem, err error) {
-	incomplete, complete, err = e.scanIncompleteAndComplete(ctx, event, expt)
+	rows, err := e.exptItemResultRepo.ScanCurrentRequests(ctx, event.SpaceID, event.ExptID, event.ExptRunID, event.Ext[entity.RetryYieldExtKey] == "true")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, errno.WrapMQRetryErr(err)
 	}
-
-	if submitCnt := e.getItemConcurNum(ctx, expt) - len(incomplete); submitCnt > 0 {
-		toSubmit, err = e.scanToSubmit(ctx, event, expt, int64(submitCnt))
-		if err != nil {
-			return nil, nil, nil, err
+	// 先对账再分类：终态 + reserved 的行如果拖到分类之后才释放，本拍仍会把它算成
+	// incomplete 而多发一次 nextTick（B1 的永久 incomplete 就是这样开始的）。
+	reconcileTerminalResourceDebt(ctx, e.Manager, event, expt, rows)
+	candidates := make([]*entity.ExptEvalItem, 0)
+	toSubmit = make([]*entity.ExptEvalItem, 0)
+	incomplete = make([]*entity.ExptEvalItem, 0)
+	complete = make([]*entity.ExptEvalItem, 0)
+	for _, source := range rows {
+		if source == nil {
+			return nil, nil, nil, errno.NewMQRetryErr("nil current item source")
+		}
+		item := &entity.ExptEvalItem{ExptID: event.ExptID, EvalSetVersionID: expt.EvalSet.EvaluationSetVersion.ID, ItemID: source.ItemID, Publication: source.Publication, PublicationObserved: source.PublicationObserved, Source: source.Source, State: source.Status, RequestID: source.RequestID, Mode: source.Mode, RetryTimes: source.RetryTimes, UpdatedAt: source.UpdatedAt, ObservationUnstable: source.ObservationUnstable}
+		if source.ObservationUnstable {
+			// Preserve an active item's concurrency slot, but do not let a
+			// terminal row's transient mismatch keep the run incomplete forever.
+			if source.Status == entity.ItemRunState_Processing || source.QuotaReservationState.IsQuotaReserved() {
+				incomplete = append(incomplete, item)
+			}
+			continue
+		}
+		if source.Status == entity.ItemRunState_Processing || source.QuotaReservationState.IsQuotaReserved() {
+			incomplete = append(incomplete, item)
+		}
+		if source.ResultState == entity.ExptItemResultStateLogged {
+			complete = append(complete, item)
+		}
+		if source.Status == entity.ItemRunState_Queueing && !source.QuotaReservationState.IsQuotaReserved() {
+			candidates = append(candidates, item)
 		}
 	}
-
+	limit := e.getItemConcurNum(ctx, expt) - len(incomplete)
+	if limit > 0 {
+		if limit > len(candidates) {
+			limit = len(candidates)
+		}
+		toSubmit = append(toSubmit, candidates[:limit]...)
+	}
 	return toSubmit, incomplete, complete, nil
 }
 
 func (e *exptBaseExec) scanIncompleteAndComplete(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment) (incomplete, complete []*entity.ExptEvalItem, err error) {
+	if _, ok := e.exptItemResultRepo.(repo.IExptCurrentResultRepo); ok {
+		_, incomplete, complete, err = e.ScanEvalItems(ctx, event, expt)
+		return incomplete, complete, err
+	}
 	rls, _, err := e.exptItemResultRepo.ScanItemRunLogs(ctx, event.ExptID, event.ExptRunID, &entity.ExptItemRunLogFilter{
 		RawFilter: true,
 		RawCond:   clause.Expr{SQL: "status IN (?) OR result_state = ?", Vars: []interface{}{[]int32{int32(entity.ItemRunState_Processing)}, int32(entity.ExptItemResultStateLogged)}},
@@ -1320,6 +1521,20 @@ func (e *exptBaseExec) exptEnd(ctx context.Context, event *entity.ExptScheduleEv
 		return nil
 	}
 
+	if event.ExptRunMode != entity.EvaluationModeAppend && event.ExptRunMode != entity.EvaluationModeTrialRun && expt.ExptType != entity.ExptType_Online {
+		if calibration, ok := e.resultSvc.(ExptManualRetryFilterService); ok {
+			ready, err := reconcileManualRetryFilterBeforeFinish(ctx, calibration, event.SpaceID, event.ExptID, event.ExptRunID)
+			if err != nil {
+				return errno.WrapMQRetryErr(err)
+			}
+			if !ready {
+				return errno.NewMQRetryErr("manual retry filter calibration pending")
+			}
+		} else if _, current := e.exptItemResultRepo.(repo.IExptCurrentResultRepo); current {
+			return errno.NewMQRetryErr("manual retry filter calibration service missing")
+		}
+	}
+
 	completeCID := fmt.Sprintf("exptexec:onend:%d", event.ExptRunID)
 	if err := e.Manager.CompleteRun(ctx, event.ExptID, event.ExptRunID, event.SpaceID, event.Session, entity.WithCID(completeCID), entity.WithCompleteInterval(time.Second*2)); err != nil {
 		return err
@@ -1344,7 +1559,7 @@ func (e *exptBaseExec) exptEnd(ctx context.Context, event *entity.ExptScheduleEv
 // 直接查 DB 是否仍有 Queueing/Processing 的 item(不受并发名额门控影响)，limit 1 即可，
 // 仅在准备收工这条冷路径触发，成本可控。
 func (e *exptBaseExec) hasPendingAfterRescan(ctx context.Context, event *entity.ExptScheduleEvent) (bool, error) {
-	rls, _, err := e.exptItemResultRepo.ScanItemRunLogs(ctx, event.ExptID, event.ExptRunID, &entity.ExptItemRunLogFilter{
+	rls, _, err := e.exptItemResultRepo.ScanItemRunLogs(contexts.WithCtxWriteDB(ctx), event.ExptID, event.ExptRunID, &entity.ExptItemRunLogFilter{
 		Status: []entity.ItemRunState{entity.ItemRunState_Queueing, entity.ItemRunState_Processing},
 	}, 0, 1, event.SpaceID)
 	if err != nil {
@@ -1354,6 +1569,18 @@ func (e *exptBaseExec) hasPendingAfterRescan(ctx context.Context, event *entity.
 		logs.CtxInfo(ctx, "[ExptEval] rescan before end found pending item, keep ticking, expt_id: %v, expt_run_id: %v, item_id: %v, status: %v",
 			event.ExptID, event.ExptRunID, rls[0].ItemID, rls[0].Status)
 		return true, nil
+	}
+	// Legacy test doubles do not implement the production current-result port.
+	// Production also rescans Logged so publication can retry before calibration.
+	if _, current := e.exptItemResultRepo.(repo.IExptCurrentResultRepo); current {
+		logged := entity.ExptItemResultStateLogged
+		logs, _, err := e.exptItemResultRepo.ScanItemRunLogs(contexts.WithCtxWriteDB(ctx), event.ExptID, event.ExptRunID, &entity.ExptItemRunLogFilter{ResultState: &logged}, 0, 1, event.SpaceID)
+		if err != nil {
+			return false, err
+		}
+		if len(logs) > 0 {
+			return true, nil
+		}
 	}
 	return false, nil
 }
@@ -1416,10 +1643,14 @@ func makeEndIdemKey(event *entity.ExptScheduleEvent) string {
 }
 
 type retryItemResetDeps struct {
+	manager                  IExptManager
 	evaluationSetItemService EvaluationSetItemService
 	exptItemResultRepo       repo.IExptItemResultRepo
 	exptTurnResultRepo       repo.IExptTurnResultRepo
+	exptStatsRepo            repo.IExptStatsRepo
+	exptRepo                 repo.IExperimentRepo
 	idgenerator              idgen.IIDGenerator
+	resultSvc                ExptResultService
 }
 
 func itemVersionIDPtr(versionID int64) *int64 {
@@ -1519,78 +1750,160 @@ func fetchEvaluationSetItemsByRefs(ctx context.Context, deps retryItemResetDeps,
 	return items, itemVersionByItemID, nil
 }
 
-func resetRetryRunLogsForItems(ctx context.Context, deps retryItemResetDeps, event *entity.ExptScheduleEvent, items []*entity.EvaluationSetItem, itemVersionByItemID map[int64]int64) ([]int64, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-
+// legacyResetRetryItemsForNewRun keeps third-party repos without the atomic
+// extension compatible; the production manager and repo always use the path below.
+func legacyResetRetryItemsForNewRun(ctx context.Context, deps retryItemResetDeps, event *entity.ExptScheduleEvent, expt *entity.Experiment, unique map[int64]*entity.EvaluationSetItem, itemVersionByItemID map[int64]int64) error {
+	itemIDs := maps.ToSlice(unique, func(id int64, _ *entity.EvaluationSetItem) int64 { return id })
+	sort.Slice(itemIDs, func(i, j int) bool { return itemIDs[i] < itemIDs[j] })
 	turnCnt := 0
-	for _, item := range items {
+	for _, item := range unique {
 		turnCnt += len(item.Turns)
 	}
-
-	ids, err := deps.idgenerator.GenMultiIDs(ctx, len(items)+turnCnt)
+	itemResults, err := deps.exptItemResultRepo.MGetItemResults(ctx, event.ExptID, itemIDs, event.SpaceID)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	ids, err := deps.idgenerator.GenMultiIDs(ctx, len(unique)+turnCnt)
+	if err != nil {
+		return err
+	}
+	resultByItemID := make(map[int64]*entity.ExptItemResult, len(itemResults))
+	for _, result := range itemResults {
+		if result != nil {
+			resultByItemID[result.ItemID] = result
+		}
 	}
 
-	idIdx := 0
-	itemIDs := make([]int64, 0, len(items))
-	itemIDSet := make(map[int64]bool, len(items))
+	itemRunLogs := make([]*entity.ExptItemResultRunLog, 0, len(itemIDs))
 	itemTurnIDs := make([]*entity.ItemTurnID, 0, turnCnt)
-	itemRunLogs := make([]*entity.ExptItemResultRunLog, 0, len(items))
-
-	for _, item := range items {
-		if item == nil {
-			continue
-		}
-		if !itemIDSet[item.ItemID] {
-			itemIDs = append(itemIDs, item.ItemID)
-			itemIDSet[item.ItemID] = true
-		}
+	for i, itemID := range itemIDs {
+		item := unique[itemID]
 		itemVersionID := gptr.Indirect(item.ItemVersionID)
 		if itemVersionID == 0 {
-			itemVersionID = itemVersionByItemID[item.ItemID]
+			itemVersionID = itemVersionByItemID[itemID]
+		}
+		if itemVersionID == 0 && resultByItemID[itemID] != nil {
+			itemVersionID = resultByItemID[itemID].ItemVersionID
 		}
 		itemRunLogs = append(itemRunLogs, &entity.ExptItemResultRunLog{
-			ID:            ids[idIdx],
-			SpaceID:       event.SpaceID,
-			ExptID:        event.ExptID,
-			ExptRunID:     event.ExptRunID,
-			ItemID:        item.ItemID,
-			ItemVersionID: itemVersionID,
-			Status:        int32(entity.ItemRunState_Queueing),
+			ID: ids[i], SpaceID: event.SpaceID, ExptID: event.ExptID, ExptRunID: event.ExptRunID,
+			ItemID: itemID, ItemVersionID: itemVersionID, Status: int32(entity.ItemRunState_Queueing),
 		})
-		idIdx++
-
 		for _, turn := range item.Turns {
-			itemTurnIDs = append(itemTurnIDs, &entity.ItemTurnID{ItemID: item.ItemID, TurnID: turn.ID})
+			itemTurnIDs = append(itemTurnIDs, &entity.ItemTurnID{ItemID: itemID, TurnID: turn.ID})
 		}
 	}
-
-	if len(itemIDs) == 0 {
-		return nil, nil
+	if err := startRetryMutation(ctx, deps.exptRepo, event, expt); err != nil {
+		return err
 	}
 	if err := deps.exptItemResultRepo.UpdateItemsResult(ctx, event.SpaceID, event.ExptID, itemIDs, map[string]any{
-		"status":      int32(entity.ItemRunState_Queueing),
-		"expt_run_id": event.ExptRunID,
+		"err_msg": nil, "status": int32(entity.ItemRunState_Queueing), "expt_run_id": event.ExptRunID,
 	}); err != nil {
-		return nil, err
+		return err
 	}
 	if err := deps.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, itemTurnIDs, event.SpaceID, map[string]any{
-		"status":           int32(entity.TurnRunState_Queueing),
-		"target_result_id": int64(0),
-		"expt_run_id":      event.ExptRunID,
+		"err_msg": nil, "status": int32(entity.TurnRunState_Queueing), "target_result_id": int64(0), "expt_run_id": event.ExptRunID,
 	}); err != nil {
-		return nil, err
+		return err
 	}
 	if err := clearExptTurnRunLogResultRefsOnItems(ctx, deps.exptTurnResultRepo, event.SpaceID, event.ExptID, event.ExptRunID, itemIDs); err != nil {
-		return nil, err
+		return err
 	}
 	if err := deps.exptItemResultRepo.BatchCreateNXRunLogs(ctx, itemRunLogs); err != nil {
-		return nil, err
+		return err
 	}
-	return itemIDs, nil
+
+	delta := make(map[entity.ItemRunState]int)
+	for _, result := range resultByItemID {
+		switch result.Status {
+		case entity.ItemRunState_Processing, entity.ItemRunState_Success, entity.ItemRunState_Fail, entity.ItemRunState_Terminal:
+			delta[result.Status]--
+			delta[entity.ItemRunState_Queueing]++
+		}
+	}
+	if len(delta) > 0 {
+		if err := deps.exptStatsRepo.ArithOperateCount(ctx, event.ExptID, event.SpaceID, &entity.StatsCntArithOp{OpStatusCnt: delta}); err != nil {
+			return err
+		}
+	}
+	if deps.resultSvc != nil {
+		if err := deps.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, itemIDs); err != nil {
+			logs.CtxError(ctx, "legacyResetRetryItemsForNewRun UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, err)
+		}
+	}
+	return nil
+}
+
+func resetRetryItemsForNewRun(ctx context.Context, deps retryItemResetDeps, event *entity.ExptScheduleEvent, expt *entity.Experiment, items []*entity.EvaluationSetItem, itemVersionByItemID map[int64]int64) error {
+	unique := make(map[int64]*entity.EvaluationSetItem, len(items))
+	for _, item := range items {
+		if item != nil {
+			unique[item.ItemID] = item
+		}
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	guard, hasGuard := deps.manager.(IExptNewRunItemLocker)
+	resetter, hasResetter := deps.exptItemResultRepo.(repo.IExptRetryItemResetRepo)
+	if !hasGuard || !hasResetter {
+		if _, production := deps.manager.(*ExptMangerImpl); production {
+			return errno.NewMQRetryErr("retry item reset transaction provider missing")
+		}
+		return legacyResetRetryItemsForNewRun(ctx, deps, event, expt, unique, itemVersionByItemID)
+	}
+
+	type resetRequest struct {
+		runLog  *entity.ExptItemResultRunLog
+		turnIDs []int64
+	}
+	itemIDs := maps.ToSlice(unique, func(id int64, _ *entity.EvaluationSetItem) int64 { return id })
+	sort.Slice(itemIDs, func(i, j int) bool { return itemIDs[i] < itemIDs[j] })
+	turnCnt := 0
+	for _, item := range unique {
+		turnCnt += len(item.Turns)
+	}
+	ids, err := deps.idgenerator.GenMultiIDs(ctx, len(unique)+turnCnt)
+	if err != nil {
+		return err
+	}
+	requests := make(map[int64]resetRequest, len(unique))
+	for i, itemID := range itemIDs {
+		item := unique[itemID]
+		itemVersionID := gptr.Indirect(item.ItemVersionID)
+		if itemVersionID == 0 {
+			itemVersionID = itemVersionByItemID[itemID]
+		}
+		request := resetRequest{runLog: &entity.ExptItemResultRunLog{
+			ID: ids[i], SpaceID: event.SpaceID, ExptID: event.ExptID, ExptRunID: event.ExptRunID,
+			ItemID: itemID, ItemVersionID: itemVersionID, Status: int32(entity.ItemRunState_Queueing),
+		}}
+		for _, turn := range item.Turns {
+			request.turnIDs = append(request.turnIDs, turn.ID)
+		}
+		requests[itemID] = request
+	}
+
+	resetItemIDs := make([]int64, 0, len(itemIDs))
+	resetErr := guard.WithNewRunItemLocks(ctx, event.SpaceID, event.ExptID, event.ExptRunID, itemIDs, func(itemCtx context.Context, itemID int64) error {
+		request := requests[itemID]
+		applied, err := resetter.ResetItemForRetry(itemCtx, event.SpaceID, event.ExptID, event.ExptRunID, request.runLog, request.turnIDs)
+		if applied {
+			resetItemIDs = append(resetItemIDs, itemID)
+		}
+		return err
+	})
+
+	// All item locks have been released; refresh every committed reset even when
+	// a later item failed, so its old terminal filter cannot survive initialization.
+	if deps.resultSvc != nil && len(resetItemIDs) > 0 {
+		filterCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		if err := deps.resultSvc.UpsertExptTurnResultFilter(filterCtx, event.SpaceID, event.ExptID, resetItemIDs); err != nil {
+			logs.CtxError(ctx, "resetRetryItemsForNewRun UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, err)
+		}
+	}
+	return resetErr
 }
 
 func NewExptRetryAllExec(
@@ -1654,6 +1967,33 @@ func (e *ExptRetryAllExec) Mode() entity.ExptRunMode {
 	return entity.EvaluationModeRetryAll
 }
 
+func (e *ExptRetryAllExec) retryResetDeps() retryItemResetDeps {
+	return retryItemResetDeps{
+		manager: e.manager, evaluationSetItemService: e.evaluationSetItemService,
+		exptItemResultRepo: e.exptItemResultRepo, exptTurnResultRepo: e.exptTurnResultRepo,
+		exptStatsRepo: e.exptStatsRepo, exptRepo: e.exptRepo, idgenerator: e.idgenerator, resultSvc: e.resultSvc,
+	}
+}
+
+func startRetryMutation(ctx context.Context, exptRepo repo.IExperimentRepo, event *entity.ExptScheduleEvent, expt *entity.Experiment) error {
+	if !entity.IsExptFinished(expt.Status) {
+		return nil
+	}
+	if err := exptRepo.Update(ctx, &entity.Experiment{Status: entity.ExptStatus_Processing, ID: event.ExptID, SpaceID: event.SpaceID}); err != nil {
+		return err
+	}
+	expt.Status = entity.ExptStatus_Processing
+	return nil
+}
+
+func finishRetryMutation(ctx context.Context, exptRepo repo.IExperimentRepo, event *entity.ExptScheduleEvent, expt *entity.Experiment) error {
+	if marker, ok := exptRepo.(repo.IExptRetryRunStatusRepo); ok {
+		_, err := marker.MarkRetryProcessing(ctx, event.SpaceID, event.ExptID, event.ExptRunID)
+		return err
+	}
+	return exptRepo.Update(ctx, &entity.Experiment{Status: entity.ExptStatus_Processing, ID: event.ExptID, SpaceID: event.SpaceID})
+}
+
 func (e *ExptRetryAllExec) ExptStart(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment) error {
 	idemKey := makeStartIdemKey(event)
 	exist, err := e.idem.Exist(ctx, idemKey)
@@ -1663,6 +2003,7 @@ func (e *ExptRetryAllExec) ExptStart(ctx context.Context, event *entity.ExptSche
 	if exist {
 		return nil
 	}
+
 	if expt.EvalSetSourceType == entity.ExptEvalSetSourceType_MultiSetConfig {
 		return e.exptStartMultiSet(ctx, event, expt, idemKey)
 	}
@@ -1702,78 +2043,8 @@ func (e *ExptRetryAllExec) ExptStart(ctx context.Context, event *entity.ExptSche
 		itemCnt += len(items)
 		pageToken = nextPageToken
 		total = gptr.Indirect(t)
-
-		turnCnt := 0
-		for _, item := range items {
-			turnCnt += len(item.Turns)
-		}
-
-		ids, err := e.idgenerator.GenMultiIDs(ctx, len(items)+turnCnt)
-		if err != nil {
+		if err := resetRetryItemsForNewRun(ctx, e.retryResetDeps(), event, expt, items, nil); err != nil {
 			return err
-		}
-
-		idIdx := 0
-		itemIDs := gslice.ToMap(items, func(t *entity.EvaluationSetItem) (int64, bool) { return t.ItemID, true })
-		itemTurnIDs := make([]*entity.ItemTurnID, 0, len(items))
-		// 平移 item_version_id: List 返回的 item 自带版本 (版本评测集真值, 无版本评测集为 0)。
-		// 新 run_log 必须带上, 否则 BuildExptRecordEvalCtx 兜底读到 0, 下游按 nil 版本查询报 601100201
-		// (item_version_id or item_version is required)。
-		itemVersionByItemID := make(map[int64]int64, len(items))
-		for _, item := range items {
-			itemVersionByItemID[item.ItemID] = gptr.Indirect(item.ItemVersionID)
-			for _, turn := range item.Turns {
-				itemIDs[item.ItemID] = true
-				itemTurnIDs = append(itemTurnIDs, &entity.ItemTurnID{
-					ItemID: item.ItemID,
-					TurnID: turn.ID,
-				})
-			}
-		}
-
-		itemRunLogs := make([]*entity.ExptItemResultRunLog, 0, len(itemIDs))
-		for itemID := range itemIDs {
-			itemRunLogs = append(itemRunLogs, &entity.ExptItemResultRunLog{
-				ID:            ids[idIdx],
-				SpaceID:       event.SpaceID,
-				ExptID:        event.ExptID,
-				ExptRunID:     event.ExptRunID,
-				ItemID:        itemID,
-				ItemVersionID: itemVersionByItemID[itemID],
-				Status:        int32(entity.ItemRunState_Queueing),
-			})
-			idIdx++
-		}
-
-		if err := e.exptItemResultRepo.UpdateItemsResult(ctx, event.SpaceID, event.ExptID, maps.ToSlice(itemIDs, func(k int64, v bool) int64 { return k }), map[string]any{
-			"status":      int32(entity.ItemRunState_Queueing),
-			"expt_run_id": event.ExptRunID,
-		}); err != nil {
-			return err
-		}
-
-		if err := e.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, itemTurnIDs, event.SpaceID, map[string]any{
-			"status":           int32(entity.TurnRunState_Queueing),
-			"target_result_id": int64(0),
-			"expt_run_id":      event.ExptRunID,
-		}); err != nil {
-			return err
-		}
-
-		if err := clearExptTurnRunLogResultRefsOnItems(ctx, e.exptTurnResultRepo, event.SpaceID, event.ExptID, event.ExptRunID, maps.ToSlice(itemIDs, func(k int64, v bool) int64 { return k })); err != nil {
-			return err
-		}
-
-		if err := e.exptItemResultRepo.BatchCreateNXRunLogs(ctx, itemRunLogs); err != nil {
-			return err
-		}
-
-		// reset 后主动刷 CK expt_turn_result_filter,避免加速器读到重试前的旧终态
-		if e.resultSvc != nil {
-			pageItemIDs := maps.ToSlice(itemIDs, func(k int64, v bool) int64 { return k })
-			if ferr := e.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, pageItemIDs); ferr != nil {
-				logs.CtxError(ctx, "ExptRetryAllExec.ExptStart UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, ferr)
-			}
 		}
 
 		if (total > 0 && itemCnt >= int(total)) || len(items) == 0 || pageToken == nil || *pageToken == "" {
@@ -1783,31 +2054,7 @@ func (e *ExptRetryAllExec) ExptStart(ctx context.Context, event *entity.ExptSche
 		time.Sleep(time.Millisecond * 30)
 	}
 
-	got, err := e.exptStatsRepo.Get(ctx, event.ExptID, event.SpaceID)
-	if err != nil {
-		return err
-	}
-
-	pendingCnt := got.PendingItemCnt + got.FailItemCnt + got.TerminatedItemCnt + got.ProcessingItemCnt + got.SuccessItemCnt
-	got.PendingItemCnt = pendingCnt
-	got.FailItemCnt = 0
-	got.TerminatedItemCnt = 0
-	got.ProcessingItemCnt = 0
-	got.SuccessItemCnt = 0
-
-	if err := e.exptStatsRepo.Save(ctx, got); err != nil {
-		return err
-	}
-
-	logs.CtxInfo(ctx, "ExptRetryAllExec.ExptStart reset pending_cnt: %v, expt_id: %v", pendingCnt, event.ExptID)
-
-	exptDo := &entity.Experiment{
-		Status:  entity.ExptStatus_Processing,
-		ID:      event.ExptID,
-		SpaceID: event.SpaceID,
-	}
-
-	if err := e.exptRepo.Update(ctx, exptDo); err != nil {
+	if err := finishRetryMutation(ctx, e.exptRepo, event, expt); err != nil {
 		return err
 	}
 
@@ -1846,7 +2093,7 @@ func (e *ExptRetryAllExec) ScanEvalItems(ctx context.Context, event *entity.Expt
 
 func (e *ExptRetryAllExec) ExptEnd(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, toSubmit, incomplete int) (nextTick bool, err error) {
 	if toSubmit == 0 && incomplete == 0 {
-		base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService)
+		base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService, e.resultSvc)
 		pending, err := base.hasPendingAfterRescan(ctx, event)
 		if err != nil {
 			return false, err
@@ -1922,13 +2169,7 @@ func (e *ExptRetryAllExec) exptStartMultiSet(ctx context.Context, event *entity.
 		return errorx.New("exptItemRefRepo is nil, cannot retry all multiset expt, expt_id=%d", event.ExptID)
 	}
 
-	deps := retryItemResetDeps{
-		evaluationSetItemService: e.evaluationSetItemService,
-		exptItemResultRepo:       e.exptItemResultRepo,
-		exptTurnResultRepo:       e.exptTurnResultRepo,
-		idgenerator:              e.idgenerator,
-	}
-
+	deps := e.retryResetDeps()
 	var cursor int64
 	const limit int64 = 100
 	for loop := 0; loop < 10000; loop++ {
@@ -1946,16 +2187,8 @@ func (e *ExptRetryAllExec) exptStartMultiSet(ctx context.Context, event *entity.
 		if err != nil {
 			return err
 		}
-		resetItemIDs, err := resetRetryRunLogsForItems(ctx, deps, event, items, itemVersionByItemID)
-		if err != nil {
+		if err := resetRetryItemsForNewRun(ctx, deps, event, expt, items, itemVersionByItemID); err != nil {
 			return err
-		}
-
-		// reset 后主动刷 CK expt_turn_result_filter,避免加速器读到重试前的旧终态
-		if e.resultSvc != nil && len(resetItemIDs) > 0 {
-			if ferr := e.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, resetItemIDs); ferr != nil {
-				logs.CtxError(ctx, "ExptRetryAllExec.exptStartMultiSet UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, ferr)
-			}
 		}
 
 		if nextCursor == 0 {
@@ -1965,21 +2198,7 @@ func (e *ExptRetryAllExec) exptStartMultiSet(ctx context.Context, event *entity.
 		time.Sleep(time.Millisecond * 30)
 	}
 
-	got, err := e.exptStatsRepo.Get(ctx, event.ExptID, event.SpaceID)
-	if err != nil {
-		return err
-	}
-	pendingCnt := got.PendingItemCnt + got.FailItemCnt + got.TerminatedItemCnt + got.ProcessingItemCnt + got.SuccessItemCnt
-	got.PendingItemCnt = pendingCnt
-	got.FailItemCnt = 0
-	got.TerminatedItemCnt = 0
-	got.ProcessingItemCnt = 0
-	got.SuccessItemCnt = 0
-	if err := e.exptStatsRepo.Save(ctx, got); err != nil {
-		return err
-	}
-
-	if err := e.exptRepo.Update(ctx, &entity.Experiment{Status: entity.ExptStatus_Processing, ID: event.ExptID, SpaceID: event.SpaceID}); err != nil {
+	if err := finishRetryMutation(ctx, e.exptRepo, event, expt); err != nil {
 		return err
 	}
 	if e.templateManager != nil {
@@ -2029,6 +2248,14 @@ func (e *ExptRetryItemsExec) Mode() entity.ExptRunMode {
 	return entity.EvaluationModeRetryItems
 }
 
+func (e *ExptRetryItemsExec) retryResetDeps() retryItemResetDeps {
+	return retryItemResetDeps{
+		manager: e.manager, evaluationSetItemService: e.evaluationSetItemService,
+		exptItemResultRepo: e.exptItemResultRepo, exptTurnResultRepo: e.exptTurnResultRepo,
+		exptStatsRepo: e.exptStatsRepo, exptRepo: e.exptRepo, idgenerator: e.idgenerator, resultSvc: e.resultSvc,
+	}
+}
+
 func (e *ExptRetryItemsExec) ExptStart(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment) error {
 	idemKey := makeStartIdemKey(event)
 	exist, err := e.idem.Exist(ctx, idemKey)
@@ -2043,11 +2270,7 @@ func (e *ExptRetryItemsExec) ExptStart(ctx context.Context, event *entity.ExptSc
 		return err
 	}
 
-	if err := e.exptRepo.Update(ctx, &entity.Experiment{
-		Status:  entity.ExptStatus_Processing,
-		ID:      event.ExptID,
-		SpaceID: event.SpaceID,
-	}); err != nil {
+	if err := finishRetryMutation(ctx, e.exptRepo, event, expt); err != nil {
 		return err
 	}
 
@@ -2080,12 +2303,8 @@ func (e *ExptRetryItemsExec) ExptStart(ctx context.Context, event *entity.ExptSc
 }
 
 func (e *ExptRetryItemsExec) resetEvalItems(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, itemIDs []int64) error {
-	got, err := e.exptStatsRepo.Get(ctx, event.ExptID, event.SpaceID)
-	if err != nil {
-		return err
-	}
 	if expt.EvalSetSourceType == entity.ExptEvalSetSourceType_MultiSetConfig {
-		return e.resetEvalItemsMultiSet(ctx, event, expt, itemIDs, got)
+		return e.resetEvalItemsMultiSet(ctx, event, expt, itemIDs)
 	}
 
 	var (
@@ -2093,7 +2312,7 @@ func (e *ExptRetryItemsExec) resetEvalItems(ctx context.Context, event *entity.E
 		evalSetVersionID = expt.EvalSet.EvaluationSetVersion.ID
 		pageSize         = int32(100)
 	)
-
+	deps := e.retryResetDeps()
 	for _, chunk := range gslice.Chunk(itemIDs, int(pageSize)) {
 		logs.CtxInfo(ctx, "ExptRetryItemsExec.resetEvalItems scan item, expt_id: %v, expt_run_id: %v, eval_set_id: %v, eval_set_ver_id: %v, item_ids: %v",
 			event.ExptID, event.ExptRunID, evalSetID, evalSetVersionID, chunk)
@@ -2108,120 +2327,16 @@ func (e *ExptRetryItemsExec) resetEvalItems(ctx context.Context, event *entity.E
 		if err != nil {
 			return err
 		}
-
-		turnCnt := 0
-		for _, item := range items {
-			turnCnt += len(item.Turns)
-		}
-
-		ids, err := e.idgenerator.GenMultiIDs(ctx, len(items)+turnCnt)
-		if err != nil {
+		if err := resetRetryItemsForNewRun(ctx, deps, event, expt, items, nil); err != nil {
 			return err
 		}
-
-		idIdx := 0
-		itemIDMap := gslice.ToMap(items, func(t *entity.EvaluationSetItem) (int64, bool) { return t.ItemID, true })
-		itemTurnIDs := make([]*entity.ItemTurnID, 0, len(items))
-		for _, item := range items {
-			for _, turn := range item.Turns {
-				itemIDMap[item.ItemID] = true
-				itemTurnIDs = append(itemTurnIDs, &entity.ItemTurnID{
-					ItemID: item.ItemID,
-					TurnID: turn.ID,
-				})
-			}
-		}
-
-		irs, err := e.exptItemResultRepo.MGetItemResults(ctx, event.ExptID, chunk, event.SpaceID)
-		if err != nil {
-			return err
-		}
-
-		// 平移 item_version_id: 新 run_log 必须带上首次执行时冻结的 item 版本, 否则
-		// BuildExptRecordEvalCtx 兜底读到 0, 构造 ItemVersionQueries[*].ItemVersionID=nil,
-		// 下游 BatchGetDatasetItemsByVersion 校验拒绝 (biz err 601100201: item_version_id
-		// or item_version is required)。真值来源: expt_item_result.ItemVersionID。
-		itemVersionByItemID := make(map[int64]int64, len(irs))
-		for _, ir := range irs {
-			if ir == nil {
-				continue
-			}
-			itemVersionByItemID[ir.ItemID] = ir.ItemVersionID
-			switch ir.Status {
-			case entity.ItemRunState_Processing:
-				got.ProcessingItemCnt--
-				got.PendingItemCnt++
-			case entity.ItemRunState_Success:
-				got.SuccessItemCnt--
-				got.PendingItemCnt++
-			case entity.ItemRunState_Fail:
-				got.FailItemCnt--
-				got.PendingItemCnt++
-			case entity.ItemRunState_Terminal:
-				got.TerminatedItemCnt--
-				got.PendingItemCnt++
-			default:
-			}
-		}
-
-		itemRunLogs := make([]*entity.ExptItemResultRunLog, 0, len(itemIDMap))
-		for itemID := range itemIDMap {
-			itemRunLogs = append(itemRunLogs, &entity.ExptItemResultRunLog{
-				ID:            ids[idIdx],
-				SpaceID:       event.SpaceID,
-				ExptID:        event.ExptID,
-				ExptRunID:     event.ExptRunID,
-				ItemID:        itemID,
-				ItemVersionID: itemVersionByItemID[itemID],
-				Status:        int32(entity.ItemRunState_Queueing),
-			})
-			idIdx++
-		}
-
-		if err := e.exptItemResultRepo.UpdateItemsResult(ctx, event.SpaceID, event.ExptID, maps.ToSlice(itemIDMap, func(k int64, v bool) int64 { return k }), map[string]any{
-			"status":      int32(entity.ItemRunState_Queueing),
-			"expt_run_id": event.ExptRunID,
-		}); err != nil {
-			return err
-		}
-
-		if err := e.exptTurnResultRepo.UpdateTurnResults(ctx, event.ExptID, itemTurnIDs, event.SpaceID, map[string]any{
-			"status":           int32(entity.TurnRunState_Queueing),
-			"target_result_id": int64(0),
-			"expt_run_id":      event.ExptRunID,
-		}); err != nil {
-			return err
-		}
-
-		if err := clearExptTurnRunLogResultRefsOnItems(ctx, e.exptTurnResultRepo, event.SpaceID, event.ExptID, event.ExptRunID, maps.ToSlice(itemIDMap, func(k int64, v bool) int64 { return k })); err != nil {
-			return err
-		}
-
-		if err := e.exptItemResultRepo.BatchCreateNXRunLogs(ctx, itemRunLogs); err != nil {
-			return err
-		}
-
-		// reset 后主动刷 CK expt_turn_result_filter,避免加速器读到重试前的旧终态
-		if e.resultSvc != nil {
-			pageItemIDs := maps.ToSlice(itemIDMap, func(k int64, v bool) int64 { return k })
-			if ferr := e.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, pageItemIDs); ferr != nil {
-				logs.CtxError(ctx, "ExptRetryItemsExec.resetEvalItems UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, ferr)
-			}
-		}
-
 		time.Sleep(time.Millisecond * 30)
 	}
-
-	if err := e.exptStatsRepo.Save(ctx, got); err != nil {
-		return err
-	}
-
-	logs.CtxInfo(ctx, "ExptRetryItemsExec.resetEvalItems reset stat: %v, expt_id: %v", json.Jsonify(got), event.ExptID)
 	time.Sleep(time.Second * 3)
 	return nil
 }
 
-func (e *ExptRetryItemsExec) resetEvalItemsMultiSet(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, itemIDs []int64, got *entity.ExptStats) error {
+func (e *ExptRetryItemsExec) resetEvalItemsMultiSet(ctx context.Context, event *entity.ExptScheduleEvent, expt *entity.Experiment, itemIDs []int64) error {
 	if len(itemIDs) == 0 {
 		return nil
 	}
@@ -2229,12 +2344,7 @@ func (e *ExptRetryItemsExec) resetEvalItemsMultiSet(ctx context.Context, event *
 		return errorx.New("exptItemRefRepo is nil, cannot retry multiset items, expt_id=%d", event.ExptID)
 	}
 
-	deps := retryItemResetDeps{
-		evaluationSetItemService: e.evaluationSetItemService,
-		exptItemResultRepo:       e.exptItemResultRepo,
-		exptTurnResultRepo:       e.exptTurnResultRepo,
-		idgenerator:              e.idgenerator,
-	}
+	deps := e.retryResetDeps()
 	const pageSize = int32(100)
 	for _, chunk := range gslice.Chunk(itemIDs, int(pageSize)) {
 		refs, err := e.exptItemRefRepo.MGetByExptIDAndItemIDs(ctx, event.SpaceID, event.ExptID, chunk)
@@ -2251,46 +2361,11 @@ func (e *ExptRetryItemsExec) resetEvalItemsMultiSet(ctx context.Context, event *
 		if err != nil {
 			return err
 		}
-
-		irs, err := e.exptItemResultRepo.MGetItemResults(ctx, event.ExptID, chunk, event.SpaceID)
-		if err != nil {
+		if err := resetRetryItemsForNewRun(ctx, deps, event, expt, items, itemVersionByItemID); err != nil {
 			return err
-		}
-		for _, ir := range irs {
-			switch ir.Status {
-			case entity.ItemRunState_Processing:
-				got.ProcessingItemCnt--
-				got.PendingItemCnt++
-			case entity.ItemRunState_Success:
-				got.SuccessItemCnt--
-				got.PendingItemCnt++
-			case entity.ItemRunState_Fail:
-				got.FailItemCnt--
-				got.PendingItemCnt++
-			case entity.ItemRunState_Terminal:
-				got.TerminatedItemCnt--
-				got.PendingItemCnt++
-			default:
-			}
-		}
-
-		if _, err := resetRetryRunLogsForItems(ctx, deps, event, items, itemVersionByItemID); err != nil {
-			return err
-		}
-
-		// reset 后主动刷 CK expt_turn_result_filter,避免加速器读到重试前的旧终态
-		if e.resultSvc != nil && len(chunk) > 0 {
-			if ferr := e.resultSvc.UpsertExptTurnResultFilter(ctx, event.SpaceID, event.ExptID, chunk); ferr != nil {
-				logs.CtxError(ctx, "ExptRetryItemsExec.resetEvalItemsMultiSet UpsertExptTurnResultFilter fail, expt_id: %v, err: %v", event.ExptID, ferr)
-			}
 		}
 		time.Sleep(time.Millisecond * 30)
 	}
-
-	if err := e.exptStatsRepo.Save(ctx, got); err != nil {
-		return err
-	}
-	logs.CtxInfo(ctx, "ExptRetryItemsExec.resetEvalItemsMultiSet reset stat: %v, expt_id: %v", json.Jsonify(got), event.ExptID)
 	time.Sleep(time.Second * 3)
 	return nil
 }
@@ -2313,7 +2388,7 @@ func (e *ExptRetryItemsExec) ExptEnd(ctx context.Context, event *entity.ExptSche
 
 	logs.CtxInfo(ctx, "[ExptEval] expt daemon finished, expt_id: %v, expt_run_id: %v", event.ExptID, event.ExptRunID)
 
-	got, err := e.exptRunLogRepo.Get(ctx, event.ExptID, event.ExptRunID)
+	got, err := e.exptRunLogRepo.Get(contexts.WithCtxWriteDB(ctx), event.ExptID, event.ExptRunID)
 	if err != nil {
 		return false, err
 	}
@@ -2325,7 +2400,7 @@ func (e *ExptRetryItemsExec) ExptEnd(ctx context.Context, event *entity.ExptSche
 		}
 	}
 
-	base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService)
+	base := newExptBaseExec(e.manager, e.idem, e.configer, e.exptItemResultRepo, e.publisher, e.evaluatorRecordService, e.resultSvc)
 	pending, err := base.hasPendingAfterRescan(ctx, event)
 	if err != nil {
 		return false, err
@@ -2357,8 +2432,39 @@ func (e *ExptRetryItemsExec) ScheduleStart(ctx context.Context, event *entity.Ex
 		}
 	}
 	event.ExecEvalSetItemIDs = all
+	if len(absence) == 0 {
+		return nil
+	}
+	if len(absence) > 0 {
+		items, err := e.exptItemResultRepo.BatchGet(contexts.WithCtxWriteDB(ctx), event.SpaceID, event.ExptID, absence)
+		if err != nil {
+			return err
+		}
+		materialized := make(map[int64]bool)
+		for _, item := range items {
+			if item == nil {
+				return fmt.Errorf("manual retry item missing")
+			}
+			retry, err := entity.ParseManualRetryContext(item.Ext)
+			if err != nil {
+				return err
+			}
+			if retry != nil && retry.RunID == event.ExptRunID && item.ExptRunID == event.ExptRunID && item.SpaceID == event.SpaceID && item.ExptID == event.ExptID {
+				materialized[item.ItemID] = true
+			}
+		}
+		remaining := make([]int64, 0, len(absence))
+		for _, id := range absence {
+			if !materialized[id] {
+				remaining = append(remaining, id)
+			}
+		}
+		if len(remaining) == 0 {
+			return nil
+		}
+		absence = remaining
+	}
 	logs.CtxInfo(ctx, "ExptRetryItemsExec.ScheduleStart found absent item_id: %v, expt_id: %v", absence, event.ExptID)
-
 	return e.resetEvalItems(ctx, event, expt, absence)
 }
 
@@ -2811,4 +2917,32 @@ func extractTagFilter(f *entity.ExptItemFilter) *entity.TagFilter {
 		relation = entity.TagFilterRelationAnd
 	}
 	return &entity.TagFilter{TagNames: tagNames, Relation: relation}
+}
+
+// reconcileTerminalResourceDebt 在扫描分类前对账终态行的资源债务。
+//
+// 失败只告警、不返回错误：对账是收尾工作，让它把整个调度拍打失败会把
+// "残留一次释放"升级成"run 不推进"。债务标记仍在，下一拍自然重试。
+// 只有真正清掉投影的行才会被本拍按 complete 处理（见 ScanEvalItems）。
+func reconcileTerminalResourceDebt(ctx context.Context, manager IExptManager, event *entity.ExptScheduleEvent, expt *entity.Experiment, rows []*entity.ExptItemCurrentRequest) {
+	reconciler, ok := manager.(ITerminalResourceDebtReconciler)
+	if !ok {
+		return
+	}
+	cleared := reconciler.ReconcileTerminalResourceDebt(ctx, event, expt, rows)
+	if len(cleared) == 0 {
+		return
+	}
+	released := make(map[int64]struct{}, len(cleared))
+	for _, id := range cleared {
+		released[id] = struct{}{}
+	}
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		if _, ok := released[row.ItemID]; ok {
+			row.QuotaReservationState = entity.QuotaReservationStateNone
+		}
+	}
 }

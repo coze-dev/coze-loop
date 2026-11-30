@@ -160,6 +160,7 @@ func TestExptRunLogImpl_Update(t *testing.T) {
 		name      string
 		exptID    int64
 		exptRunID int64
+		spaceID   int64
 		ufields   map[string]any
 		mockSetup func()
 		wantErr   bool
@@ -168,9 +169,10 @@ func TestExptRunLogImpl_Update(t *testing.T) {
 			name:      "success",
 			exptID:    1,
 			exptRunID: 2,
+			spaceID:   789,
 			ufields:   map[string]any{"status": 1},
 			mockSetup: func() {
-				mockDAO.EXPECT().Update(gomock.Any(), int64(1), int64(2), gomock.Any()).Return(nil)
+				mockDAO.EXPECT().Update(gomock.Any(), int64(1), int64(2), int64(789), gomock.Any()).Return(nil)
 			},
 			wantErr: false,
 		},
@@ -178,9 +180,10 @@ func TestExptRunLogImpl_Update(t *testing.T) {
 			name:      "fail_dao_error",
 			exptID:    3,
 			exptRunID: 4,
+			spaceID:   790,
 			ufields:   map[string]any{"status": 2},
 			mockSetup: func() {
-				mockDAO.EXPECT().Update(gomock.Any(), int64(3), int64(4), gomock.Any()).Return(errors.New("dao error"))
+				mockDAO.EXPECT().Update(gomock.Any(), int64(3), int64(4), int64(790), gomock.Any()).Return(errors.New("dao error"))
 			},
 			wantErr: true,
 		},
@@ -189,7 +192,7 @@ func TestExptRunLogImpl_Update(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.mockSetup()
-			err := repo.Update(context.Background(), tt.exptID, tt.exptRunID, tt.ufields)
+			err := repo.Update(context.Background(), tt.exptID, tt.exptRunID, tt.spaceID, tt.ufields)
 			if tt.wantErr {
 				assert.Error(t, err)
 			} else {
@@ -197,4 +200,32 @@ func TestExptRunLogImpl_Update(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExptRunLogImpl_TerminalCASRequiresCapableDAO(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	repo := &ExptRunLogImpl{exptRunLogDAO: mocks.NewMockIExptRunLogDAO(ctrl)}
+
+	applied, err := repo.UpdateStatusIfCurrent(context.Background(), 1, 2, 3, 4, 5)
+	assert.False(t, applied)
+	assert.Error(t, err)
+}
+
+// Legacy DAOs keep the unconditional write so old deployments still finish runs.
+func TestExptRunLogImpl_UpdateIfLatestRunLegacyFallback(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockDAO := mocks.NewMockIExptRunLogDAO(ctrl)
+	repo := &ExptRunLogImpl{exptRunLogDAO: mockDAO}
+
+	mockDAO.EXPECT().Update(gomock.Any(), int64(1), int64(2), int64(3), gomock.Any()).Return(nil)
+	applied, err := repo.UpdateIfLatestRun(context.Background(), 1, 2, 3, map[string]any{"status": 1})
+	assert.True(t, applied)
+	assert.NoError(t, err)
+
+	mockDAO.EXPECT().Update(gomock.Any(), int64(1), int64(2), int64(3), gomock.Any()).Return(errors.New("legacy update failed"))
+	applied, err = repo.UpdateIfLatestRun(context.Background(), 1, 2, 3, map[string]any{"status": 1})
+	assert.False(t, applied)
+	assert.Error(t, err)
 }

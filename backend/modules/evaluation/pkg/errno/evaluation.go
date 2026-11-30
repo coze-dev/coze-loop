@@ -144,6 +144,30 @@ const (
 	refGroupExperimentInvalidMessage           = "ref group experiment id is not a valid experiment in current space"
 	refGroupExperimentInvalidNoAffectStability = true
 
+	EvalTaskNameExistedCode              = 601204020 // evaluation task name already existed in the workspace
+	evalTaskNameExistedMessage           = "evaluation task name already existed"
+	evalTaskNameExistedNoAffectStability = true
+
+	EvalTaskRunModeInvalidCode              = 601204021 // evaluation task run mode is invalid or required run mode config is missing
+	evalTaskRunModeInvalidMessage           = "evaluation task run mode is invalid"
+	evalTaskRunModeInvalidNoAffectStability = true
+
+	EvalSetRunModeUnsupportedCode              = 601204022 // eval set does not support the given run mode
+	evalSetRunModeUnsupportedMessage           = "eval set does not support the given run mode"
+	evalSetRunModeUnsupportedNoAffectStability = true
+
+	EvalTaskTemplateConstraintUnsatisfiedCode              = 601204023 // analysis template constraint is not satisfied
+	evalTaskTemplateConstraintUnsatisfiedMessage           = "analysis template constraint is not satisfied"
+	evalTaskTemplateConstraintUnsatisfiedNoAffectStability = true
+
+	EvalTaskStatusNotAllowedCode              = 601204024 // operation is not allowed in current evaluation task status
+	evalTaskStatusNotAllowedMessage           = "operation is not allowed in current evaluation task status"
+	evalTaskStatusNotAllowedNoAffectStability = true
+
+	EvalTaskConfigNotEditableCode              = 601204025 // the given evaluation task config field is not editable
+	evalTaskConfigNotEditableMessage           = "the given evaluation task config field is not editable"
+	evalTaskConfigNotEditableNoAffectStability = true
+
 	ContentTypeNotSupportedCode              = 601205000 // content type is not supported
 	contentTypeNotSupportedMessage           = "content type is not supported"
 	contentTypeNotSupportedNoAffectStability = true
@@ -400,9 +424,7 @@ const (
 	exptMultiSetSpaceNotAllowedMessage           = "the space is not allowed to create multi-set experiments"
 	exptMultiSetSpaceNotAllowedNoAffectStability = true
 
-	// 沙箱 agent 评测对象上报结果错误码 (5073-5083)。沙箱侧上报时用下列细分码替代通用 CallTargetFail，
-	// 便于 metrics classifier / 前端展示按 reason 分类。触发要点见每条 comment。
-	SandboxAgentModelNotFoundCode              = 601205073 // sandbox agent target reported model_not_found (trigger: {code:10003, msg:"model X not found"})
+	SandboxAgentModelNotFoundCode              = 601205073 // sandbox agent target reported model_not_found (trigger: {code:10003, msg:"model X not found, allow:..."})
 	sandboxAgentModelNotFoundMessage           = "sandbox agent: model not found"
 	sandboxAgentModelNotFoundNoAffectStability = false
 
@@ -430,7 +452,7 @@ const (
 	sandboxAgentSessionNotWaitingInputMessage           = "sandbox agent: session not waiting input"
 	sandboxAgentSessionNotWaitingInputNoAffectStability = true
 
-	SandboxAgentCmdForwardPortNotReadyCode              = 601205080 // sandbox agent target reported cmd_forward_port_not_ready (trigger: port 16259 timeout, "Failed to connect to localhost port 16259", VSCode cmd exec failure, "[Errno 111] Connection refused")
+	SandboxAgentCmdForwardPortNotReadyCode              = 601205080 // sandbox agent target reported cmd_forward_port_not_ready (trigger: port 16259 timeout / "Failed to connect to localhost port 16259" / VSCode cmd exec failure / "[Errno 111] Connection refused")
 	sandboxAgentCmdForwardPortNotReadyMessage           = "sandbox agent: cmd forward port not ready"
 	sandboxAgentCmdForwardPortNotReadyNoAffectStability = false
 
@@ -438,7 +460,7 @@ const (
 	sandboxAgentNetworkMessage           = "sandbox agent: network error"
 	sandboxAgentNetworkNoAffectStability = false
 
-	SandboxAgentIDEHostMismatchCode              = 601205082 // sandbox agent target reported ide_host_mismatch (trigger: (a) "CN 环境机器不支持评测海外 IDE"; (b) /Applications/Trae.app/.../product.json missing and combined does not contain "Trae CN.app")
+	SandboxAgentIDEHostMismatchCode              = 601205082 // sandbox agent target reported ide_host_mismatch (trigger: (a) explicit "CN 环境机器不支持评测海外 IDE"; (b) /Applications/Trae.app/.../product.json missing and combined does not contain "Trae CN.app")
 	sandboxAgentIDEHostMismatchMessage           = "sandbox agent: IDE host mismatch"
 	sandboxAgentIDEHostMismatchNoAffectStability = true
 
@@ -446,7 +468,6 @@ const (
 	sandboxAgentConfigNameMismatchMessage           = "sandbox agent: config_name mismatch"
 	sandboxAgentConfigNameMismatchNoAffectStability = true
 
-	// 实验/行级超时错误码（用于把超时原因暴露给用户，替代原来落库为空 err_msg 或英文 raw string 的实现）
 	ExptZombieTimeoutCode              = 601205084 // 实验整体运行时长超过阈值被超时终止（HandleEventCheck 触发）
 	exptZombieTimeoutMessage           = "实验已超过最大执行时长被终止"
 	exptZombieTimeoutNoAffectStability = false
@@ -461,17 +482,12 @@ const (
 
 	ItemQuotaImpossibleCode              = 601205087 // 实验行申报的资源量超过调度域登记上限，任何配置下都无法调度（central scheduler 每拍授予点触发）
 	itemQuotaImpossibleMessage           = "实验行申报的资源量超过调度域上限，任何配置下都无法调度，已被置为失败"
-	itemQuotaImpossibleNoAffectStability = true // 结构性配置错误（申报>上限），非系统稳定性问题
+	itemQuotaImpossibleNoAffectStability = true
 
-	// ItemManuallyTerminatedCode 行级终止（TerminateExperimentItems 触发）。用户主动放弃该行，不是系统故障，
-	// 故 noAffectStability = true，不计入稳定性口径。message 会经 err_msg 落库并由 ItemSystemInfo.Error 透给前端展示。
-	// ⚠️ 原取 601205087，与 main 上新增的 ItemQuotaImpossibleCode 撞号（两边并行开发各自取了下一个空位），
-	// 合并时本码顺延到 601205088；601205087 归 main 先到者。
-	ItemManuallyTerminatedCode              = 601205088
+	ItemManuallyTerminatedCode              = 601205088 // 行级终止（TerminateExperimentItems 触发）；用户主动终止，不计入稳定性口径
 	itemManuallyTerminatedMessage           = "该行被用户主动终止"
 	itemManuallyTerminatedNoAffectStability = true
 
-	// SandboxAgent 评测对象阶段性错误码 (601206xxx)：按沙箱内执行阶段划分，便于按阶段做 metrics 分类与用户前端展示。
 	SandboxAgentSetupErrorCode              = 601206001 // sandbox agent target setup phase error: agent 初始化 / 环境依赖装载失败
 	sandboxAgentSetupErrorMessage           = "sandbox agent: agent setup failed"
 	sandboxAgentSetupErrorNoAffectStability = false
@@ -499,6 +515,34 @@ const (
 	SandboxAgentUnknownErrorCode              = 601206205 // sandbox agent target unknown error: 未能归类到上述阶段的兜底错误
 	sandboxAgentUnknownErrorMessage           = "sandbox agent: unknown error"
 	sandboxAgentUnknownErrorNoAffectStability = false
+
+	ManualRetryRunConflictCode              = 601204101 // same-run manual retry run_conflict
+	manualRetryRunConflictMessage           = "run_conflict"
+	manualRetryRunConflictNoAffectStability = true
+
+	ManualRetryRunFinishedCode              = 601204102 // same-run manual retry run_finished
+	manualRetryRunFinishedMessage           = "run_finished"
+	manualRetryRunFinishedNoAffectStability = true
+
+	ManualRetryRequestConflictCode              = 601204103 // same-run manual retry request_conflict
+	manualRetryRequestConflictMessage           = "request_conflict"
+	manualRetryRequestConflictNoAffectStability = true
+
+	ManualRetryCapacityCode              = 601204104 // same-run manual retry receipt_capacity
+	manualRetryCapacityMessage           = "receipt_capacity"
+	manualRetryCapacityNoAffectStability = true
+
+	ManualRetryBusyCode              = 601204105 // same-run manual retry retry_busy
+	manualRetryBusyMessage           = "retry_busy"
+	manualRetryBusyNoAffectStability = true
+
+	ManualRetryIdentityRequiredCode              = 601204107 // same-run manual retry identity required
+	manualRetryIdentityRequiredMessage           = "identity_required"
+	manualRetryIdentityRequiredNoAffectStability = true
+
+	ManualRetryUnsupportedTypeCode              = 601204108 // same-run manual retry unsupported experiment type
+	manualRetryUnsupportedTypeMessage           = "unsupported_experiment_type"
+	manualRetryUnsupportedTypeNoAffectStability = true
 )
 
 func init() {
@@ -705,6 +749,42 @@ func init() {
 		RefGroupExperimentInvalidCode,
 		refGroupExperimentInvalidMessage,
 		code.WithAffectStability(!refGroupExperimentInvalidNoAffectStability),
+	)
+
+	code.Register(
+		EvalTaskNameExistedCode,
+		evalTaskNameExistedMessage,
+		code.WithAffectStability(!evalTaskNameExistedNoAffectStability),
+	)
+
+	code.Register(
+		EvalTaskRunModeInvalidCode,
+		evalTaskRunModeInvalidMessage,
+		code.WithAffectStability(!evalTaskRunModeInvalidNoAffectStability),
+	)
+
+	code.Register(
+		EvalSetRunModeUnsupportedCode,
+		evalSetRunModeUnsupportedMessage,
+		code.WithAffectStability(!evalSetRunModeUnsupportedNoAffectStability),
+	)
+
+	code.Register(
+		EvalTaskTemplateConstraintUnsatisfiedCode,
+		evalTaskTemplateConstraintUnsatisfiedMessage,
+		code.WithAffectStability(!evalTaskTemplateConstraintUnsatisfiedNoAffectStability),
+	)
+
+	code.Register(
+		EvalTaskStatusNotAllowedCode,
+		evalTaskStatusNotAllowedMessage,
+		code.WithAffectStability(!evalTaskStatusNotAllowedNoAffectStability),
+	)
+
+	code.Register(
+		EvalTaskConfigNotEditableCode,
+		evalTaskConfigNotEditableMessage,
+		code.WithAffectStability(!evalTaskConfigNotEditableNoAffectStability),
 	)
 
 	code.Register(
@@ -1227,6 +1307,48 @@ func init() {
 		SandboxAgentUnknownErrorCode,
 		sandboxAgentUnknownErrorMessage,
 		code.WithAffectStability(!sandboxAgentUnknownErrorNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryRunConflictCode,
+		manualRetryRunConflictMessage,
+		code.WithAffectStability(!manualRetryRunConflictNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryRunFinishedCode,
+		manualRetryRunFinishedMessage,
+		code.WithAffectStability(!manualRetryRunFinishedNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryRequestConflictCode,
+		manualRetryRequestConflictMessage,
+		code.WithAffectStability(!manualRetryRequestConflictNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryCapacityCode,
+		manualRetryCapacityMessage,
+		code.WithAffectStability(!manualRetryCapacityNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryBusyCode,
+		manualRetryBusyMessage,
+		code.WithAffectStability(!manualRetryBusyNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryIdentityRequiredCode,
+		manualRetryIdentityRequiredMessage,
+		code.WithAffectStability(!manualRetryIdentityRequiredNoAffectStability),
+	)
+
+	code.Register(
+		ManualRetryUnsupportedTypeCode,
+		manualRetryUnsupportedTypeMessage,
+		code.WithAffectStability(!manualRetryUnsupportedTypeNoAffectStability),
 	)
 
 }

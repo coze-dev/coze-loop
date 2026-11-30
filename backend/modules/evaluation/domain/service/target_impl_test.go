@@ -21,6 +21,7 @@ import (
 	idgenmocks "github.com/coze-dev/coze-loop/backend/infra/idgen/mocks"
 	"github.com/coze-dev/coze-loop/backend/infra/looptracer"
 	looptracermocks "github.com/coze-dev/coze-loop/backend/infra/looptracer/mocks"
+	kitextrajectory "github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/trajectory"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/consts"
 	metricsmocks "github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/component/metrics/mocks"
 	componentmocks "github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/component/mocks"
@@ -402,7 +403,15 @@ func TestEvalTargetServiceImpl_asyncExecuteTarget(t *testing.T) {
 			name: "success",
 			prepare: func(ctx context.Context, deps *evalTargetServiceTestDeps, target *entity.EvalTarget, input *entity.EvalTargetInputData) {
 				deps.operator.EXPECT().ValidateInput(ctx, target.SpaceID, target.EvalTargetVersion.InputSchema, input).Return(nil)
-				deps.operator.EXPECT().AsyncExecute(ctx, target.SpaceID, gomock.Any()).Return(int64(999), "callee", map[string]string(nil), nil)
+				deps.operator.EXPECT().AsyncExecute(ctx, target.SpaceID, gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ int64, param *entity.ExecuteEvalTargetParam) (int64, string, map[string]string, error) {
+						if param.ExptCreatedBy != "experiment_creator" {
+							return 0, "", nil, errorx.NewByCode(errno.CommonInvalidParamCode)
+						}
+						assert.Equal(t, map[string]string{"APP_KEY": "ciphertext"}, param.RunnerEnvs)
+						assert.True(t, param.RunnerEnvsResolved)
+						return 999, "callee", nil, nil
+					})
 				deps.repo.EXPECT().GetEvalTargetVersion(ctx, target.SpaceID, target.EvalTargetVersion.ID).Return(target, nil)
 				deps.repo.EXPECT().CreateEvalTargetRecord(ctx, gomock.Any(), gomock.Any()).Return(int64(999), nil)
 				deps.metric.EXPECT().EmitRun(target.SpaceID, gomock.Any(), gomock.Any()).Times(1)
@@ -461,7 +470,14 @@ func TestEvalTargetServiceImpl_asyncExecuteTarget(t *testing.T) {
 				tt.prepare(ctx, deps, target, input)
 			}
 
-			record, callee, err := svc.asyncExecuteTarget(ctx, target.SpaceID, target, &entity.ExecuteTargetCtx{ItemID: 1, TurnID: 2}, input)
+			record, callee, err := svc.asyncExecuteTarget(ctx, target.SpaceID, target,
+				&entity.ExecuteTargetCtx{
+					ItemID:             1,
+					TurnID:             2,
+					ExptCreatedBy:      "experiment_creator",
+					RunnerEnvs:         map[string]string{"APP_KEY": "ciphertext"},
+					RunnerEnvsResolved: true,
+				}, input)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -511,6 +527,8 @@ func TestEvalTargetServiceImpl_ExecuteTarget(t *testing.T) {
 					assert.Equal(t, evalTarget.EvalTargetVersion.ID, param.VersionID)
 					assert.Equal(t, evalTarget.SourceTargetID, param.SourceTargetID)
 					assert.Equal(t, evalTarget.EvalTargetType, param.TargetType)
+					assert.Equal(t, map[string]string{"APP_KEY": "ciphertext"}, param.RunnerEnvs)
+					assert.True(t, param.RunnerEnvsResolved)
 					return outputData, entity.EvalTargetRunStatusSuccess, nil
 				})
 				return prepareResult{
@@ -607,9 +625,11 @@ func TestEvalTargetServiceImpl_ExecuteTarget(t *testing.T) {
 			}
 
 			param := &entity.ExecuteTargetCtx{
-				ExperimentRunID: gptr.Of(int64(555)),
-				ItemID:          777,
-				TurnID:          888,
+				ExperimentRunID:    gptr.Of(int64(555)),
+				ItemID:             777,
+				TurnID:             888,
+				RunnerEnvs:         map[string]string{"APP_KEY": "ciphertext"},
+				RunnerEnvsResolved: true,
 			}
 
 			deps.repo.EXPECT().GetEvalTargetVersion(ctx, evalTarget.SpaceID, evalTarget.EvalTargetVersion.ID).Return(evalTarget, nil)
@@ -867,7 +887,8 @@ func TestEvalTargetServiceImpl_ExecuteTarget_TrajectoryExtraction(t *testing.T) 
 			name: "trajectory extracted successfully - field added",
 			trajectories: []*entity.Trajectory{
 				{
-					ID: gptr.Of("traj-id"),
+					ID:       gptr.Of("traj-id"),
+					RootStep: &kitextrajectory.RootStep{},
 				},
 			},
 			expectHasField:    true,
@@ -1187,7 +1208,7 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords(t *testing.T) {
 }
 
 func TestEvalTargetServiceImpl_ReportInvokeRecords_Trajectory(t *testing.T) {
-	// do not run in parallel, this test involves time.Sleep
+	// Keep each asynchronous extraction within its own mock lifetime.
 
 	ctx := context.Background()
 	spaceID := int64(1)
@@ -1207,7 +1228,8 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_Trajectory(t *testing.T) {
 			name: "extract trajectory success - trajectory field added",
 			trajectories: []*entity.Trajectory{
 				{
-					ID: gptr.Of("traj-id"),
+					ID:       gptr.Of("traj-id"),
+					RootStep: &kitextrajectory.RootStep{},
 				},
 			},
 			expectHasField:    true,
@@ -1231,6 +1253,16 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_Trajectory(t *testing.T) {
 			deps.configer.EXPECT().BuildEvalExt(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 
 			trajectoryAdapter := trajectorymocks.NewMockITrajectoryAdapter(ctrl)
+			extractionDone := make(chan struct{})
+			waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelWait()
+			defer func() {
+				select {
+				case <-extractionDone:
+				case <-waitCtx.Done():
+					t.Error("trajectory extraction did not finish before mock teardown")
+				}
+			}()
 
 			record := &entity.EvalTargetRecord{
 				ID:                   10,
@@ -1281,12 +1313,25 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_Trajectory(t *testing.T) {
 			})
 			trajectoryAdapter.EXPECT().
 				ListTrajectory(gomock.Any(), spaceID, gomock.Any(), gomock.AssignableToTypeOf((*int64)(nil))).
-				Return(tt.trajectories, tt.err)
+				DoAndReturn(func(extractCtx context.Context, _ int64, _ []string, _ *int64) ([]*entity.Trajectory, error) {
+					// Production cancels this context after extraction and persistence.
+					context.AfterFunc(extractCtx, func() { close(extractionDone) })
+					if tt.expectHasField {
+						// A valid response may arrive after the old 1100ms observation.
+						timer := time.NewTimer(300 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-extractCtx.Done():
+							return nil, extractCtx.Err()
+						}
+					}
+					return tt.trajectories, tt.err
+				})
 
 			// use channel to safely observe async UpdateEvalTargetRecord calls from goroutine
 			updatedCh := make(chan *entity.EvalTargetRecord, 1)
-			deps.repo.EXPECT().UpdateEvalTargetRecord(gomock.Any(), gomock.Any(), gomock.Any()).
-				AnyTimes().
+			updateCall := deps.repo.EXPECT().UpdateEvalTargetRecord(gomock.Any(), gomock.Any(), gomock.Any()).
 				DoAndReturn(func(_ context.Context, rec *entity.EvalTargetRecord, _ *bool) error {
 					// non-blocking send in case of multiple updates
 					select {
@@ -1295,6 +1340,9 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_Trajectory(t *testing.T) {
 					}
 					return nil
 				})
+			if !tt.expectHasField {
+				updateCall.Times(0)
+			}
 
 			svc := &EvalTargetServiceImpl{
 				evalTargetRepo:    deps.repo,
@@ -1311,17 +1359,26 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_Trajectory(t *testing.T) {
 			assert.Equal(t, param.OutputData, saved.EvalTargetOutputData)
 			assert.Equal(t, param.Status, gptr.Indirect(saved.Status))
 
-			// wait for trajectory goroutine to complete
-			time.Sleep(1100 * time.Millisecond)
 			var updated *entity.EvalTargetRecord
-			select {
-			case updated = <-updatedCh:
-			default:
-			}
-
 			if !tt.expectHasField {
+				select {
+				case <-extractionDone:
+				case <-waitCtx.Done():
+					t.Fatal("trajectory extraction did not finish")
+				}
+				select {
+				case updated = <-updatedCh:
+				default:
+				}
 				assert.Nil(t, updated)
 				return
+			}
+
+			// Observe persistence, rather than guessing when the worker is scheduled.
+			select {
+			case updated = <-updatedCh:
+			case <-waitCtx.Done():
+				t.Fatal("trajectory update did not arrive")
 			}
 
 			require.NotNil(t, updated)
@@ -1358,6 +1415,73 @@ func TestEvalTargetServiceImpl_ExtractTrajectory_EmptyTraceID(t *testing.T) {
 	assert.Nil(t, res)
 }
 
+func TestEvalTargetServiceImpl_ExtractTrajectory_RetriesIncompleteTrajectory(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	adapter := trajectorymocks.NewMockITrajectoryAdapter(ctrl)
+	traceID := "trace-x"
+	incomplete := &entity.Trajectory{ID: &traceID}
+	complete := &entity.Trajectory{ID: &traceID, RootStep: &kitextrajectory.RootStep{}}
+
+	gomock.InOrder(
+		adapter.EXPECT().ListTrajectory(gomock.Any(), int64(1), []string{traceID}, nil).
+			Return([]*entity.Trajectory{incomplete}, nil),
+		adapter.EXPECT().ListTrajectory(gomock.Any(), int64(1), []string{traceID}, nil).
+			Return([]*entity.Trajectory{complete}, nil),
+	)
+
+	svc := &EvalTargetServiceImpl{trajectoryAdapter: adapter, trajectoryRetryInterval: time.Millisecond}
+	got, err := svc.ExtractTrajectory(context.Background(), 1, traceID, nil)
+	require.NoError(t, err)
+	assert.Same(t, complete, got)
+}
+
+func TestEvalTargetServiceImpl_ExtractTrajectory_RejectsPersistentlyIncompleteTrajectory(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	adapter := trajectorymocks.NewMockITrajectoryAdapter(ctrl)
+	traceID := "trace-x"
+	incomplete := &entity.Trajectory{ID: &traceID}
+	adapter.EXPECT().ListTrajectory(gomock.Any(), int64(1), []string{traceID}, nil).
+		Return([]*entity.Trajectory{incomplete}, nil).Times(trajectoryExtractAttempts)
+
+	svc := &EvalTargetServiceImpl{trajectoryAdapter: adapter, trajectoryRetryInterval: time.Millisecond}
+	got, err := svc.ExtractTrajectory(context.Background(), 1, traceID, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trajectory is incomplete")
+	assert.Nil(t, got)
+}
+
+// TestEvalTargetServiceImpl_ExtractTrajectory_RetryWindowCoversRootSpanLanding 复现线上偶发丢轨迹的第二层根因:
+// observability 侧 span 落库最终一致, 抽取发起时顶层 root span 尚未可见, ListTrajectory 只返回 {id, agent_steps}
+// 而 RootStep=nil → IsValid()=false。root span 往往在数十秒后才落库, 因此重试必须坚持到 root_step 出现;
+// 若窗口只有旧的 3 次, root_step 在第 5 次才出现时会被判 incomplete 丢弃。这里让前 4 次 incomplete、第 5 次 complete,
+// 断言仍能抽到——等价要求 trajectoryExtractAttempts >= 5。
+func TestEvalTargetServiceImpl_ExtractTrajectory_RetryWindowCoversRootSpanLanding(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	adapter := trajectorymocks.NewMockITrajectoryAdapter(ctrl)
+	traceID := "trace-late-root"
+	incomplete := &entity.Trajectory{ID: &traceID}                                      // 仅 agent_steps, root span 未落库
+	complete := &entity.Trajectory{ID: &traceID, RootStep: &kitextrajectory.RootStep{}} // root span 落库后
+	const rootSpanLandsOnAttempt = 5
+
+	call := 0
+	adapter.EXPECT().ListTrajectory(gomock.Any(), int64(1), []string{traceID}, nil).
+		DoAndReturn(func(_ context.Context, _ int64, _ []string, _ *int64) ([]*entity.Trajectory, error) {
+			call++
+			if call >= rootSpanLandsOnAttempt {
+				return []*entity.Trajectory{complete}, nil
+			}
+			return []*entity.Trajectory{incomplete}, nil
+		}).MinTimes(rootSpanLandsOnAttempt)
+
+	svc := &EvalTargetServiceImpl{trajectoryAdapter: adapter, trajectoryRetryInterval: time.Millisecond}
+	got, err := svc.ExtractTrajectory(context.Background(), 1, traceID, nil)
+	require.NoError(t, err)
+	assert.Same(t, complete, got)
+}
+
 // TestEvalTargetServiceImpl_ExtractTrajectory_StartTimeBuffer 验证抽取 trajectory 时下界额外向前预留 1 分钟 buffer;
 // startTimeMS 为 nil 时保持 nil 不做偏移。
 func TestEvalTargetServiceImpl_ExtractTrajectory_StartTimeBuffer(t *testing.T) {
@@ -1389,7 +1513,8 @@ func TestEvalTargetServiceImpl_ExtractTrajectory_StartTimeBuffer(t *testing.T) {
 						require.NotNil(t, got)
 						assert.Equal(t, *tt.wantOut, *got)
 					}
-					return nil, nil
+					traceID := "trace-x"
+					return []*entity.Trajectory{{ID: &traceID, RootStep: &kitextrajectory.RootStep{}}}, nil
 				})
 			svc := &EvalTargetServiceImpl{trajectoryAdapter: adapter}
 			_, err := svc.ExtractTrajectory(ctx, spaceID, "trace-x", tt.in)
@@ -1421,6 +1546,7 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryStartTime(t *testin
 	for _, tt := range tests {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
+			requestCtx, cancelRequest := context.WithCancel(ctx)
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
@@ -1445,7 +1571,7 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryStartTime(t *testin
 				AsyncUnixMS: tt.asyncUnixMS,
 			}
 
-			repo.EXPECT().GetEvalTargetRecordByIDAndSpaceID(ctx, param.SpaceID, param.RecordID).Return(record, nil)
+			repo.EXPECT().GetEvalTargetRecordByIDAndSpaceID(requestCtx, param.SpaceID, param.RecordID).Return(record, nil)
 			repo.EXPECT().SaveEvalTargetRecord(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			repo.EXPECT().UpdateEvalTargetRecord(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 			configer.EXPECT().GetErrCtrl(gomock.Any()).Return(&entity.ExptErrCtrl{}).AnyTimes()
@@ -1456,7 +1582,8 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryStartTime(t *testin
 			gotStartCh := make(chan int64, 1)
 			trajectoryAdapter.EXPECT().
 				ListTrajectory(gomock.Any(), spaceID, gomock.Any(), gomock.Any()).
-				DoAndReturn(func(_ context.Context, _ int64, _ []string, startMS *int64) ([]*entity.Trajectory, error) {
+				DoAndReturn(func(extractCtx context.Context, _ int64, _ []string, startMS *int64) ([]*entity.Trajectory, error) {
+					require.NoError(t, extractCtx.Err(), "后台轨迹抽取不应继承已取消的请求 context")
 					var v int64
 					if startMS != nil {
 						v = *startMS
@@ -1465,7 +1592,7 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryStartTime(t *testin
 					case gotStartCh <- v:
 					default:
 					}
-					return []*entity.Trajectory{{ID: gptr.Of("traj")}}, nil
+					return []*entity.Trajectory{{ID: gptr.Of("traj"), RootStep: &kitextrajectory.RootStep{}}}, nil
 				})
 
 			svc := &EvalTargetServiceImpl{
@@ -1474,8 +1601,9 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryStartTime(t *testin
 				configer:          configer,
 			}
 
-			err := svc.ReportInvokeRecords(ctx, param)
+			err := svc.ReportInvokeRecords(requestCtx, param)
 			require.NoError(t, err)
+			cancelRequest()
 
 			// 等异步抽取 goroutine(sleep 1s interval)完成
 			time.Sleep(1200 * time.Millisecond)
@@ -1486,6 +1614,106 @@ func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryStartTime(t *testin
 				t.Fatal("ListTrajectory was not called")
 			}
 		})
+	}
+}
+
+// TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryBudgetCoversAllAttempts 验证:
+// 后台轨迹抽取的超时预算(extractCtx)必须覆盖"每一次 ListTrajectory RPC + 重试间隔 + 落库",
+// 且不被等待期(extractInterval)蚕食。线上根因是:
+//   - 等待期 extractInterval 与工作期共用一个 extractCtx 预算;
+//   - 工作期预算里只算了 (attempts-1)*retryInterval + persistTimeout, 完全没给 attempts 次 RPC 留时间。
+//
+// 于是当 trace 尚未最终一致、需要多次重试、每次 ListTrajectory RPC 又各耗一定时间时, 最后一次 RPC
+// 拿到的 ctx 剩余会 <= 0, 以 timeout=0s 失败(实测 actual≈1.48s), trajectory 丢失。
+//
+// 本测试模拟前若干次抽取到"不完整"轨迹(触发重试)且每次 RPC 各耗 800ms; 断言最后一次 RPC 被调用时,
+// 其 ctx 剩余预算仍能容纳一次落库(>= persistTimeout)。修复前: 最后一次 RPC 要么根本没机会跑(ctx 已 Done),
+// 要么剩余远不足 persistTimeout → 断言失败。
+func TestEvalTargetServiceImpl_ReportInvokeRecords_TrajectoryBudgetCoversAllAttempts(t *testing.T) {
+	// do not run in parallel: involves real time for the async trajectory goroutine
+	spaceID := int64(1)
+	// extractInterval 取一个较大值, 复现"等待期与工作期共用预算";用 3s 保证 UT 快速。
+	const extractIntervalSec = int64(3)
+	const perRPCCost = 800 * time.Millisecond // 模拟单次 ListTrajectory RPC 耗时
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	repo := repomocks.NewMockIEvalTargetRepo(ctrl)
+	configer := componentmocks.NewMockIConfiger(ctrl)
+	trajectoryAdapter := trajectorymocks.NewMockITrajectoryAdapter(ctrl)
+
+	record := &entity.EvalTargetRecord{
+		ID:                   10,
+		SpaceID:              spaceID,
+		Status:               gptr.Of(entity.EvalTargetRunStatusAsyncInvoking),
+		EvalTargetOutputData: &entity.EvalTargetOutputData{},
+		TraceID:              "trace-budget",
+		BaseInfo:             &entity.BaseInfo{CreatedAt: gptr.Of(int64(2_000_000))},
+	}
+	param := &entity.ReportTargetRecordParam{
+		SpaceID:    spaceID,
+		RecordID:   record.ID,
+		Status:     entity.EvalTargetRunStatusSuccess,
+		OutputData: &entity.EvalTargetOutputData{},
+	}
+
+	repo.EXPECT().GetEvalTargetRecordByIDAndSpaceID(requestCtx, param.SpaceID, param.RecordID).Return(record, nil)
+	repo.EXPECT().SaveEvalTargetRecord(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+	repo.EXPECT().UpdateEvalTargetRecord(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
+	configer.EXPECT().GetErrCtrl(gomock.Any()).Return(&entity.ExptErrCtrl{}).AnyTimes()
+	configer.EXPECT().GetTargetTrajectoryConf(gomock.Any()).AnyTimes().Return(&entity.TargetTrajectoryConf{
+		SpaceExtractIntervalSecond: map[int64]int64{spaceID: extractIntervalSec},
+	})
+
+	traceID := record.TraceID
+	incomplete := &entity.Trajectory{ID: &traceID}                                      // 无 RootStep → IsValid()=false, 触发重试
+	complete := &entity.Trajectory{ID: &traceID, RootStep: &kitextrajectory.RootStep{}} // 最后一次抽到完整
+
+	lastRemainingCh := make(chan time.Duration, 1)
+	call := 0
+	trajectoryAdapter.EXPECT().
+		ListTrajectory(gomock.Any(), spaceID, gomock.Any(), gomock.Any()).
+		DoAndReturn(func(extractCtx context.Context, _ int64, _ []string, _ *int64) ([]*entity.Trajectory, error) {
+			call++
+			time.Sleep(perRPCCost) // 模拟 RPC 真实耗时
+			if call >= trajectoryExtractAttempts {
+				var remaining time.Duration
+				if dl, ok := extractCtx.Deadline(); ok {
+					remaining = time.Until(dl)
+				} else {
+					remaining = time.Hour
+				}
+				select {
+				case lastRemainingCh <- remaining:
+				default:
+				}
+				return []*entity.Trajectory{complete}, nil
+			}
+			return []*entity.Trajectory{incomplete}, nil
+		}).Times(trajectoryExtractAttempts)
+
+	svc := &EvalTargetServiceImpl{
+		evalTargetRepo:    repo,
+		trajectoryAdapter: trajectoryAdapter,
+		configer:          configer,
+		// 用毫秒级 retryInterval 把重试等待压到可忽略: 本测试只验"工作预算覆盖 attempts 次 RPC",
+		// 与重试间隔长短无关; 用生产默认(10s)会让 UT 空等数十秒。
+		trajectoryRetryInterval: time.Millisecond,
+	}
+
+	err := svc.ReportInvokeRecords(requestCtx, param)
+	require.NoError(t, err)
+	cancelRequest() // 模拟请求返回后 ctx 被取消
+
+	select {
+	case remaining := <-lastRemainingCh:
+		// 最后一次 ListTrajectory 返回后, 还要走 UpdateEvalTargetRecord 落库(persistTimeout)。
+		assert.GreaterOrEqual(t, remaining, evalTargetRecordPersistTimeout,
+			"最后一次抽取时 ctx 剩余预算不足以落库, 会因 timeout=0s 丢 trajectory")
+	case <-time.After(time.Duration(extractIntervalSec)*time.Second + time.Duration(trajectoryExtractAttempts)*perRPCCost + 8*time.Second):
+		t.Fatal("最后一次 ListTrajectory 未被调用(预算被提前耗尽)")
 	}
 }
 
@@ -2594,7 +2822,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 		defer ctrl.Finish()
 		mockRepo := repomocks.NewMockIEvalTargetRepo(ctrl)
 		svc := &EvalTargetServiceImpl{evalTargetRepo: mockRepo}
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, nil, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, nil, 100, "msg", false)
 		// 无任何 mock 期望
 	})
 
@@ -2606,7 +2834,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 
 		mockRepo.EXPECT().ListEvalTargetRecordByIDsAndSpaceID(gomock.Any(), int64(1), []int64{10}).
 			Return(nil, errors.New("db error"))
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
 	})
 
 	t.Run("无 versionID 提前返回, 不调 BatchGetEvalTargetVersion", func(t *testing.T) {
@@ -2618,7 +2846,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 		// 所有 record 的 TargetVersionID 都是 0
 		mockRepo.EXPECT().ListEvalTargetRecordByIDsAndSpaceID(gomock.Any(), int64(1), []int64{10}).
 			Return([]*entity.EvalTargetRecord{{ID: 10, TargetVersionID: 0}}, nil)
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
 	})
 
 	t.Run("BatchGetEvalTargetVersion 失败安静返回", func(t *testing.T) {
@@ -2631,7 +2859,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 			Return([]*entity.EvalTargetRecord{{ID: 10, TargetVersionID: 20, SpaceID: 1, Status: gptr.Of(entity.EvalTargetRunStatusAsyncInvoking)}}, nil)
 		mockRepo.EXPECT().BatchGetEvalTargetVersion(gomock.Any(), int64(1), gomock.Any()).
 			Return(nil, errors.New("db error"))
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
 	})
 
 	t.Run("非 SandboxAgent 类型不写 Save", func(t *testing.T) {
@@ -2650,7 +2878,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 				EvalTargetType:    entity.EvalTargetTypeCozeBot,
 				EvalTargetVersion: &entity.EvalTargetVersion{ID: 20},
 			}}, nil)
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
 	})
 
 	t.Run("SandboxAgent + AsyncInvoking 落 Fail 状态并销毁", func(t *testing.T) {
@@ -2704,7 +2932,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 				return &rpc.SandboxDestroyResponse{}, nil
 			}).Times(1)
 
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10, 11}, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10, 11}, 100, "msg", false)
 
 		select {
 		case <-destroyDone:
@@ -2768,7 +2996,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox(t *testing
 				return &rpc.SandboxDestroyResponse{}, nil
 			}).Times(2)
 
-		svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
+		_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", false)
 
 		for i := 0; i < 2; i++ {
 			select {
@@ -3037,7 +3265,7 @@ func TestSandboxExecuteIDsOf_BothExtKeyShapes(t *testing.T) {
 func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T) {
 	t.Run("nil adapter 不触发", func(t *testing.T) {
 		svc := &EvalTargetServiceImpl{}
-		svc.destroySandboxExecute(context.Background(), "task", 1, []string{"id"}, false)
+		_ = svc.destroySandboxExecute(context.Background(), "task", 1, 1, []string{"id"}, false)
 	})
 
 	t.Run("空列表不触发", func(t *testing.T) {
@@ -3045,7 +3273,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T)
 		defer ctrl.Finish()
 		mockSched := trajectorymocks.NewMockISandboxSchedulerAdapter(ctrl)
 		svc := &EvalTargetServiceImpl{sandboxSchedulerAdapter: mockSched}
-		svc.destroySandboxExecute(context.Background(), "task", 1, nil, false)
+		_ = svc.destroySandboxExecute(context.Background(), "task", 1, 1, nil, false)
 		// 无 EXPECT: 一次 RPC 都不该发
 	})
 
@@ -3064,7 +3292,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T)
 				close(done)
 				return &rpc.SandboxDestroyResponse{}, nil
 			})
-		svc.destroySandboxExecute(context.Background(), "T", 9, []string{"exec-1", "extra-2"}, false)
+		_ = svc.destroySandboxExecute(context.Background(), "T", 9, 9, []string{"exec-1", "extra-2"}, false)
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -3093,7 +3321,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T)
 				return &rpc.SandboxDestroyResponse{}, nil
 			})
 
-		svc.destroySandboxExecute(context.Background(), "T", 9, []string{"T-orch", "T-macvm"}, false)
+		_ = svc.destroySandboxExecute(context.Background(), "T", 9, 9, []string{"T-orch", "T-macvm"}, false)
 		for i := 0; i < 2; i++ {
 			select {
 			case <-done:
@@ -3125,7 +3353,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T)
 		// 于是重试落在测试结束之后, 撞 gomock 在已完成的 *testing.T 上 Fatalf ——
 		// -race 下整包 exit=1 却没有任何 --- FAIL 行, 极难定位。同步调用天然无悬空 goroutine。
 		assert.NotPanics(t, func() {
-			svc.destroySandboxExecuteSync(context.Background(), "T", 9, []string{"e"}, false)
+			_ = svc.destroySandboxExecuteSync(context.Background(), "T", 9, 9, []string{"e"}, false)
 		})
 		assert.GreaterOrEqual(t, atomic.LoadInt32(&calls), int32(1), "至少尝试一次 Destroy")
 	})
@@ -3147,7 +3375,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T)
 				assert.Equal(t, []string{"e"}, req.ExecuteIDs)
 				return &rpc.SandboxDestroyResponse{}, nil
 			})
-		svc.destroySandboxExecuteSync(context.Background(), "T", 9, []string{"e"}, false)
+		_ = svc.destroySandboxExecuteSync(context.Background(), "T", 9, 9, []string{"e"}, false)
 		assert.Equal(t, int32(2), atomic.LoadInt32(&calls), "第一次失败后必须重试一次并成功")
 	})
 
@@ -3174,7 +3402,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ListAndZombie(t *testing.T)
 				return &rpc.SandboxDestroyResponse{}, nil
 			})
 
-		svc.destroySandboxExecute(canceled, "T", 9, []string{"e"}, false)
+		_ = svc.destroySandboxExecute(canceled, "T", 9, 9, []string{"e"}, false)
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
@@ -3208,7 +3436,7 @@ func TestEvalTargetServiceImpl_destroySandboxExecute_ZombieTimeoutFlag(t *testin
 					close(done)
 					return &rpc.SandboxDestroyResponse{}, nil
 				})
-			svc.destroySandboxExecute(context.Background(), "t", 1, []string{"2"}, tc.zombie)
+			_ = svc.destroySandboxExecute(context.Background(), "t", 1, 1, []string{"2"}, tc.zombie)
 			select {
 			case <-done:
 			case <-time.After(2 * time.Second):
@@ -3253,7 +3481,7 @@ func TestEvalTargetServiceImpl_TerminateAsyncRecordsAndDestroySandbox_ZombieTime
 			return &rpc.SandboxDestroyResponse{}, nil
 		}).Times(1)
 
-	svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", true)
+	_ = svc.TerminateAsyncRecordsAndDestroySandbox(context.Background(), 1, []int64{10}, 100, "msg", true)
 	select {
 	case <-destroyDone:
 	case <-time.After(2 * time.Second):

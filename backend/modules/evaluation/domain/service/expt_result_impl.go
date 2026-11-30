@@ -93,6 +93,8 @@ func NewExptResultService(
 }
 
 type ExptResultServiceImpl struct {
+	resultPublishRepo        repo.IExptResultPublishRepo
+	resultPublishLocker      ManualRetryLockerFactory
 	ExptItemResultRepo       repo.IExptItemResultRepo
 	ExptTurnResultRepo       repo.IExptTurnResultRepo
 	ExptStatsRepo            repo.IExptStatsRepo
@@ -156,6 +158,27 @@ func (e ExptResultServiceImpl) GetExptItemTurnResults(ctx context.Context, exptI
 }
 
 func (e ExptResultServiceImpl) RecordItemRunLogs(ctx context.Context, exptID, exptRunID, itemID, spaceID int64, expt *entity.Experiment) ([]*entity.ExptTurnEvaluatorResultRef, error) {
+	if e.resultPublishRepo != nil {
+		source, err := e.GetItemResultPublishSource(ctx, spaceID, exptID, exptRunID, itemID)
+		if err != nil {
+			return nil, err
+		}
+		if !publicationReady(source) {
+			return nil, nil
+		}
+		publication, err := e.PrepareItemResultPublication(ctx, source, expt)
+		if err != nil {
+			return nil, err
+		}
+		applied, err := e.PublishPreparedItemResult(ctx, publication, nil)
+		if err != nil || !applied {
+			return nil, err
+		}
+		return publication.Refs, nil
+	}
+	if _, actual := e.ExptItemResultRepo.(repo.IExptCurrentResultRepo); actual {
+		return nil, errno.NewMQRetryErr("real result repository missing atomic publication wiring")
+	}
 	itemRunLog, err := e.ExptItemResultRepo.GetItemRunLog(ctx, exptID, exptRunID, itemID, spaceID)
 	if err != nil {
 		return nil, err
@@ -851,7 +874,13 @@ func (e ExptResultServiceImpl) ListTurnResult(ctx context.Context, param *entity
 				}
 			}
 			// 如果errOccur为true，直接跳过后续filter流程，继续执行ListTurnResult
-			if !errOccur {
+			if errOccur {
+				// item_key 强筛选请求 fail-loud：继续走下去会用空 itemIDs + 原分页查 RDS，
+				// 等于未筛选全量，且覆盖原始错误
+				if filterAccelerator.HasItemKeyFilter() {
+					return nil, nil, 0, err
+				}
+			} else {
 				page = entity.Page{} // filter表查询后，后续无需再带分页条件
 			}
 		}
@@ -2870,13 +2899,33 @@ func (e ExptResultServiceImpl) ManualUpsertExptTurnResultFilter(ctx context.Cont
 		logs.CtxError(ctx, "Failed to send ExptTurnResultFilterEvent, err: %v", err)
 	}
 
+	if e.resultPublishLocker != nil {
+		return e.UpsertExptTurnResultFilter(ctx, spaceID, exptID, itemIDs)
+	}
+	if _, current := e.ExptItemResultRepo.(repo.IExptCurrentResultRepo); current {
+		return errno.NewMQRetryErr("manual filter independent item locker missing")
+	}
 	return nil
 }
 
-func (e ExptResultServiceImpl) UpsertExptTurnResultFilter(ctx context.Context, spaceID, exptID int64, itemIDs []int64) error {
+func (e ExptResultServiceImpl) upsertExptTurnResultFilterLocked(ctx context.Context, space, expt int64, ids []int64) error {
+	filters, err := e.buildExptTurnResultFiltersLocked(ctx, space, expt, ids)
+	if err != nil {
+		return err
+	}
+	if len(filters) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return errno.WrapMQRetryErr(err)
+	}
+	return e.exptTurnResultFilterRepo.Save(ctx, filters)
+}
+
+func (e ExptResultServiceImpl) buildExptTurnResultFiltersLocked(ctx context.Context, spaceID, exptID int64, itemIDs []int64) ([]*entity.ExptTurnResultFilterEntity, error) {
 	// 当前方法中space_id和expt_id必填，item_ids选填
 	if spaceID == 0 || exptID == 0 {
-		return fmt.Errorf("UpsertExptTurnResultFilter: invalid space_id or expt_id")
+		return nil, fmt.Errorf("UpsertExptTurnResultFilter: invalid space_id or expt_id")
 	}
 	ctx = contexts.WithCtxWriteDB(ctx) // 更新result时需要取最新的result
 
@@ -2887,11 +2936,11 @@ func (e ExptResultServiceImpl) UpsertExptTurnResultFilter(ctx context.Context, s
 	var allTurnResults []*entity.ExptTurnResult
 	for {
 		if loopCnt >= maxLoop {
-			return fmt.Errorf("UpsertExptTurnResultFilter: 超过最大循环次数，可能存在死循环，已查%d条", len(allTurnResults))
+			return nil, fmt.Errorf("UpsertExptTurnResultFilter: 超过最大循环次数，可能存在死循环，已查%d条", len(allTurnResults))
 		}
 		turnResults, total, err := e.ExptTurnResultRepo.ListTurnResultByItemIDs(ctx, spaceID, exptID, itemIDs, entity.NewPage(offset, limit), false)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(turnResults) == 0 {
 			break
@@ -2904,7 +2953,7 @@ func (e ExptResultServiceImpl) UpsertExptTurnResultFilter(ctx context.Context, s
 		loopCnt++
 	}
 	if len(allTurnResults) == 0 {
-		return nil
+		return nil, nil
 	}
 	itemIDMap := make(map[int64]bool)
 	for _, turnResult := range allTurnResults {
@@ -2915,11 +2964,11 @@ func (e ExptResultServiceImpl) UpsertExptTurnResultFilter(ctx context.Context, s
 	})
 	itemResults, err := e.ExptItemResultRepo.BatchGet(ctx, spaceID, exptID, itemIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exptTurnResultFilterKeyMappings, err := e.exptTurnResultFilterRepo.GetExptTurnResultFilterKeyMappings(ctx, spaceID, exptID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exptTurnResultFilterKeyMappingEvaluatorMap := make(map[string]*entity.ExptTurnResultFilterKeyMapping)
 	exptTurnResultFilterKeyMappingAnnotationMap := make(map[string]*entity.ExptTurnResultFilterKeyMapping)
@@ -2941,19 +2990,28 @@ func (e ExptResultServiceImpl) UpsertExptTurnResultFilter(ctx context.Context, s
 		e.ExptTurnResultRepo, e.ExptItemResultRepo, e.ExptAnnotateRepo, e.evalTargetRepo, e.evalTargetService, e.evaluatorRecordService, e.evaluationSetItemService, e.evaluationSetVersionService, e.evaluationSetService, e.analysisService, exptTurnResultFilterKeyMappingEvaluatorMap, exptTurnResultFilterKeyMappingAnnotationMap, make(map[int64]entity.ItemRunState), e.fileProvider, e.scoreCalculator)
 
 	// ★ 多评测集实验: 逐 item 取归属评测集(含版本), 供写 expt_turn_result_filter 时按行回填。
-	// 拿不到(老调用方未注入 repo / 查询失败)时只告警, 退化为按主集写, 不阻塞写入。
-	payloadBuilder.ItemID2EvalSetRef = e.loadItemEvalSetRefs(ctx, spaceID, exptID, itemIDs)
+	// 正式刷新在锁内读取，错误上抛；未注入 factory 的旧测试保留兼容路径。
+	if e.resultPublishLocker != nil && e.exptItemRefRepo != nil {
+		refs, err := e.exptItemRefRepo.MGetByExptIDAndItemIDs(ctx, spaceID, exptID, itemIDs)
+		if err != nil {
+			return nil, err
+		}
+		payloadBuilder.ItemID2EvalSetRef = make(map[int64]*entity.ExptItemRef, len(refs))
+		for _, ref := range refs {
+			if ref != nil {
+				payloadBuilder.ItemID2EvalSetRef[ref.ItemID] = ref
+			}
+		}
+	} else {
+		payloadBuilder.ItemID2EvalSetRef = e.loadItemEvalSetRefs(ctx, spaceID, exptID, itemIDs)
+	}
 
 	exptTurnResultFilters, err := payloadBuilder.BuildTurnResultFilter(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if err = e.exptTurnResultFilterRepo.Save(ctx, exptTurnResultFilters); err != nil {
-		return err
-	}
-
-	return nil
+	return exptTurnResultFilters, nil
 }
 
 // loadItemEvalSetRefs 取 item -> expt_item_ref 映射 (多评测集实验的评测集归属真值源)。
@@ -2987,19 +3045,24 @@ func (e ExptResultServiceImpl) loadItemEvalSetRefs(ctx context.Context, spaceID,
 // 由 DAO 侧分组查询后取 item_id 并集。单评测集实验只有 1 组，行为与改动前一致。
 func (e ExptResultServiceImpl) mapItemSnapshotFilter(ctx context.Context, filter *entity.ExptTurnResultFilterAccelerator, baseExpt *entity.Experiment) error {
 	rawCond := filter.ItemSnapshotCond
+	if rawCond != nil {
+		// ItemKey 校验要先于下面的早退判断：非法条件丢弃后可能整体无 map 条件。
+		rawCond.ItemKey = sanitizeItemKeyCond(ctx, rawCond.ItemKey)
+	}
 	var rawKeywordCond *entity.ItemSnapshotFilter
 	if filter.KeywordSearch != nil {
 		rawKeywordCond = filter.KeywordSearch.ItemSnapshotFilter
 	}
 
-	hasCond := rawCond != nil && len(rawCond.StringMapFilters) > 0
+	hasCond := rawCond != nil && (len(rawCond.StringMapFilters) > 0 || rawCond.ItemKey != nil)
 	hasKeywordCond := rawKeywordCond != nil && len(rawKeywordCond.StringMapFilters) > 0
 	if !hasCond && !hasKeywordCond {
 		return nil
 	}
 	// map 类条件（评测集 schema 字段）需要 field_key → string_map/int_map/... 的映射，
 	// 对 mapping 是硬依赖：所有评测集都查不到就无法翻译条件，必须报错（让上游走 errOccur
-	// 降级到保留分页的普通查询），而不是静默返回 0 条。
+	// 降级到保留分页的普通查询），而不是静默返回 0 条。ItemKey 虽不做 subkey 映射，
+	// 但离线查询必需的分区日期 sync_ck_date 同样来自该 RPC，依赖不变。
 	needMapping := hasCond || hasKeywordCond
 
 	isOnline := baseExpt.ExptType == entity.ExptType_Online
@@ -3140,6 +3203,9 @@ func translateItemSnapshotCond(ctx context.Context, src *entity.ItemSnapshotFilt
 	if src == nil {
 		return dst, true
 	}
+	// ItemKey 是快照表物理列条件，不做 field_key -> subkey 映射，原样透传；
+	// schema 里有没有同名列也不影响它，不参与 full 判定。
+	dst.ItemKey = src.ItemKey
 	dst.BoolMapFilters = make([]*entity.FieldFilter, 0, len(src.BoolMapFilters))
 	dst.FloatMapFilters = make([]*entity.FieldFilter, 0, len(src.FloatMapFilters))
 	dst.IntMapFilters = make([]*entity.FieldFilter, 0, len(src.IntMapFilters))
@@ -3182,6 +3248,23 @@ func translateItemSnapshotCond(ctx context.Context, src *entity.ItemSnapshotFilt
 	return dst, full
 }
 
+// sanitizeItemKeyCond ItemKey 本期只支持 LIKE + 单个字符串值。其他视为非法条件：告警后丢弃
+// （等价于未传、退回不筛），而不是置 0 条 —— 非法值只会来自调用方，静默返回空列表更难排查。
+func sanitizeItemKeyCond(ctx context.Context, f *entity.FieldFilter) *entity.FieldFilter {
+	if f == nil {
+		return nil
+	}
+	if f.Op != "LIKE" || len(f.Values) != 1 {
+		logs.CtxWarn(ctx, "invalid item_key cond, only LIKE with single string value is supported, op: %v, values: %v", f.Op, f.Values)
+		return nil
+	}
+	if _, ok := f.Values[0].(string); !ok {
+		logs.CtxWarn(ctx, "invalid item_key cond value type, want string, got %T", f.Values[0])
+		return nil
+	}
+	return f
+}
+
 // 提取MapCond映射逻辑
 func (e ExptResultServiceImpl) mapTurnResultFilterCond(ctx context.Context, filter *entity.ExptTurnResultFilterAccelerator, spaceID, baseExptID int64) error {
 	if filter.MapCond == nil {
@@ -3222,7 +3305,7 @@ func (e ExptResultServiceImpl) InsertExptTurnResultFilterKeyMappings(ctx context
 	return e.exptTurnResultFilterRepo.InsertExptTurnResultFilterKeyMappings(ctx, mappings)
 }
 
-func (e ExptResultServiceImpl) CompareExptTurnResultFilters(ctx context.Context, spaceID, exptID int64, itemIDs []int64, retryTimes int32) error {
+func (e ExptResultServiceImpl) compareExptTurnResultFiltersLegacy(ctx context.Context, spaceID, exptID int64, itemIDs []int64, retryTimes int32) error {
 	ctx = contexts.WithCtxWriteDB(ctx) // 更新result时需要取最新的result
 	exptDO, err := e.ExperimentRepo.MGetByID(ctx, []int64{exptID}, spaceID)
 	if err != nil {

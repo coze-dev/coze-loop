@@ -37,6 +37,8 @@ import (
 )
 
 type EvalTargetServiceImpl struct {
+	sandboxLeasePendingRegistrar func(context.Context, *entity.EvalTargetRecord, int64, int64) error
+
 	idgen             idgen.IIDGenerator
 	metric            metrics.EvalTargetMetrics
 	evalTargetRepo    repo.IEvalTargetRepo
@@ -53,6 +55,9 @@ type EvalTargetServiceImpl struct {
 	// 若按线上预算跑就要真等十秒，压到毫秒级才能把"重试到用尽"确定性地断言完。
 	// 生产路径（wire 注入）从不设置它，走默认值。
 	sandboxDestroyRetryBudget time.Duration
+	// trajectoryRetryInterval 仅用于把单测中的最终一致性等待压到毫秒级。
+	// 生产路径不设置，使用 defaultTrajectoryRetryInterval。
+	trajectoryRetryInterval time.Duration
 }
 
 const evalTargetRecordPersistTimeout = 5 * time.Second
@@ -65,13 +70,32 @@ const defaultSandboxDestroyRetryBudget = 10 * time.Second
 // 用于吸收请求发起时间与实际 span 上报时间之间可能的时钟/延迟误差，避免漏掉最早的 span。
 const trajectoryStartTimeBufferMS = int64(60 * 1000)
 
+const (
+	// trajectoryExtractAttempts / defaultTrajectoryRetryInterval 决定抽取轨迹时对"最终一致未就绪"的坚持窗口。
+	// observability 侧 span 落库最终一致, 顶层 root span(唯一 ParentID 为空/"0" 的 span, 见 BuildTrajectoryFromSpans)
+	// 与子 span 走不同上报/落库路径, 落库延迟有长尾: 子 span 已可见时 root span 仍未落, ListTrajectory 只返回
+	// {id, agent_steps} 而 RootStep=nil, IsValid()=false。此时无法用任一 agent step 顶替 root(它们都有指向未落
+	// root 的真实 ParentID), 只能等。PPE 实测该长尾可达首次抽取后 180s~540s 才对 ListTrajectory 可见, 窗口过短
+	// (旧值 6 次 x 10s ≈ 60s)仍会在 root span 落库前判 incomplete 放弃且不再补抽 → 轨迹永久缺失。抽取全程在
+	// 后台 goroutine(脱离请求路径), 只是把 trajectory 的 UpdateEvalTargetRecord 延后, 放宽窗口无用户侧延迟代价。
+	// 取 14 次 x 30s(重试期约 7min)覆盖实测长尾, 兼顾唤醒次数不过多。
+	trajectoryExtractAttempts      = 14
+	defaultTrajectoryRetryInterval = 30 * time.Second
+	// trajectoryListPerAttemptTimeout 是单次 ListTrajectory RPC 的时间预算。计算后台抽取 ctx 总预算时
+	// 必须按 attempts 次 RPC 预留, 否则 trace 未最终一致触发多次重试时, 最后一次 RPC 会拿到近乎 0 的
+	// 剩余预算, 以 timeout=0s 立即失败并丢掉 trajectory。observability 侧实测单次约 1.5s, 取 3s 留余量。
+	trajectoryListPerAttemptTimeout = 3 * time.Second
+)
+
 // sandbox mac_vm_plus_sandbox 链路: operator 给 mac_vm 那台的 execution id 加 "-macvm" 后缀
 // (invokeID+"-macvm"), 且其 task 是 <expt_id>+"-macvm" (见 commercial operator macVMTaskID)。
 // Destroy 收尾据此把 execution 分回各自 task。两者字面量相同但语义不同 (一个是 execute id 后缀、
 // 一个是 task id 后缀), 分开命名避免误当同一概念。
 const (
-	sandboxMacVMExecuteIDSuffix = "-macvm"
-	sandboxMacVMTaskIDSuffix    = "-macvm"
+	sandboxMacVMExecuteIDSuffix   = "-macvm"
+	sandboxMacVMTaskIDSuffix      = "-macvm"
+	sandboxWindowsExecuteIDSuffix = "-windows"
+	sandboxWindowsTaskIDSuffix    = "-windows"
 )
 
 func NewEvalTargetServiceImpl(evalTargetRepo repo.IEvalTargetRepo,
@@ -476,6 +500,7 @@ func (e *EvalTargetServiceImpl) ExecuteTarget(ctx context.Context, spaceID, targ
 		return nil, err
 	}
 	outputData, runStatus, err = e.typedOperators[evalTargetDO.EvalTargetType].Execute(ctx, spaceID, &entity.ExecuteEvalTargetParam{
+		VerificationConfig:  param.VerificationConfig,
 		ExptID:              gptr.Indirect(param.ExperimentID),
 		TargetID:            targetID,
 		VersionID:           targetVersionID,
@@ -486,6 +511,9 @@ func (e *EvalTargetServiceImpl) ExecuteTarget(ctx context.Context, spaceID, targ
 		EvalTarget:          evalTargetDO,
 		EvalSetItemID:       gptr.Of(param.ItemID),
 		EvalSetTurnID:       gptr.Of(param.TurnID),
+		ExptCreatedBy:       param.ExptCreatedBy,
+		RunnerEnvs:          param.RunnerEnvs,
+		RunnerEnvsResolved:  param.RunnerEnvsResolved,
 	})
 	if err != nil {
 		return nil, err
@@ -515,14 +543,29 @@ func (e *EvalTargetServiceImpl) ExtractTrajectory(ctx context.Context, spaceID i
 	if startTimeMS != nil {
 		startTimeMS = gptr.Of(*startTimeMS - trajectoryStartTimeBufferMS)
 	}
-	trajectories, err := e.trajectoryAdapter.ListTrajectory(ctx, spaceID, []string{traceID}, startTimeMS)
-	if err != nil {
-		return nil, err
+	retryInterval := e.trajectoryRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultTrajectoryRetryInterval
 	}
-	if len(trajectories) == 0 {
-		return nil, nil
+	for attempt := 1; attempt <= trajectoryExtractAttempts; attempt++ {
+		trajectories, err := e.trajectoryAdapter.ListTrajectory(ctx, spaceID, []string{traceID}, startTimeMS)
+		if err != nil {
+			return nil, err
+		}
+		if len(trajectories) > 0 && trajectories[0].IsValid() {
+			return trajectories[0], nil
+		}
+		if attempt < trajectoryExtractAttempts {
+			timer := time.NewTimer(retryInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	return trajectories[0], nil
+	return nil, errorx.New("trajectory is incomplete after %d attempts, traceID=%s", trajectoryExtractAttempts, traceID)
 }
 
 func (e *EvalTargetServiceImpl) AsyncExecuteTarget(ctx context.Context, spaceID, targetID, targetVersionID int64,
@@ -569,30 +612,53 @@ func (e *EvalTargetServiceImpl) asyncExecuteTarget(ctx context.Context, spaceID 
 	span.SetCallType("EvalTarget")
 	ctx = looptracer.GetTracer().Inject(ctx)
 
+	lifecycle := &sandboxInvocationLifecycle{service: e, spaceID: spaceID, target: target, param: param, input: inputData, traceID: span.GetTraceID()}
+
 	invokeID, callee, ext, execErr := operator.AsyncExecute(ctx, spaceID, &entity.ExecuteEvalTargetParam{
-		ExptID:              gptr.Indirect(param.ExperimentID),
-		ExptRunID:           gptr.Indirect(param.ExperimentRunID),
-		TargetID:            targetID,
-		VersionID:           targetVersionID,
-		SourceTargetID:      target.SourceTargetID,
-		SourceTargetVersion: target.EvalTargetVersion.SourceTargetVersion,
-		Input:               inputData,
-		TargetType:          target.EvalTargetType,
-		EvalTarget:          target,
-		EvalSetItemID:       gptr.Of(param.ItemID),
-		EvalSetTurnID:       gptr.Of(param.TurnID),
-		LogID:               param.LogID,
-		ItemMeta:            param.ItemMeta,
-		ExptGroupKey:        param.ExptGroupKey,
+		PrepareSandboxExecution: lifecycle.prepare,
+		CheckSandboxExecution:   lifecycle.check,
+		VerificationConfig:      param.VerificationConfig,
+		ExptID:                  gptr.Indirect(param.ExperimentID),
+		ExptRunID:               gptr.Indirect(param.ExperimentRunID),
+		TargetID:                targetID,
+		VersionID:               targetVersionID,
+		SourceTargetID:          target.SourceTargetID,
+		SourceTargetVersion:     target.EvalTargetVersion.SourceTargetVersion,
+		Input:                   inputData,
+		TargetType:              target.EvalTargetType,
+		EvalTarget:              target,
+		EvalSetItemID:           gptr.Of(param.ItemID),
+		EvalSetTurnID:           gptr.Of(param.TurnID),
+		LogID:                   param.LogID,
+		ItemMeta:                param.ItemMeta,
+		ExptGroupKey:            param.ExptGroupKey,
 		// 透传发起实验的空间。注意这里**不能**用 spaceID —— 跨空间共享时它已是对象来源空间。
-		ExptSpaceID: param.ExptSpaceID,
+		ExptSpaceID:        param.ExptSpaceID,
+		ExptCreatedBy:      param.ExptCreatedBy,
+		RunnerEnvs:         param.RunnerEnvs,
+		RunnerEnvsResolved: param.RunnerEnvsResolved,
 	})
 	if execErr != nil {
+		lifecycle.abort(ctx, execErr)
 		// If an asynchronous call fails, return immediately without logging the error or propagating the exception.
 		// Avoid triggering a follow-up process via an asynchronous callback after a successful return.
 		logs.CtxError(ctx, "async execute target failed, spaceID=%v, targetID=%d, targetVersionID=%d, param=%v, inputData=%v, err=%v",
 			spaceID, targetID, targetVersionID, json.Jsonify(param), json.Jsonify(inputData), execErr)
 		return nil, callee, execErr
+	}
+
+	if lifecycle.record != nil {
+		if lifecycle.resumed {
+			span.Finish(ctx)
+		}
+		if !lifecycle.resumed {
+			lifecycle.record.TraceID, _ = e.emitTargetTrace(ctx, span, lifecycle.record, &entity.Session{UserID: session.UserIDInCtxOrEmpty(ctx)})
+		}
+		if err := lifecycle.finish(ctx); err != nil {
+			lifecycle.abort(ctx, err)
+			return nil, callee, err
+		}
+		return lifecycle.record, callee, nil
 	}
 
 	logs.CtxInfo(ctx, "AsyncExecute with invoke_id %v, callee: %v, target_id: %v, target_version_id: %v", invokeID, callee, targetID, targetVersionID)
@@ -648,7 +714,11 @@ func (e *EvalTargetServiceImpl) asyncExecuteTarget(ctx context.Context, spaceID 
 			executeIDs := sandboxExecuteIDsOf(ctx, record)
 			logs.CtxError(ctx, "[SandboxDestroy] create eval target record fail, destroying sandbox executes to avoid leak, invoke_id=%d, expt_id=%d, execute_ids=%v, err=%v",
 				record.ID, gptr.Indirect(param.ExperimentID), executeIDs, err)
-			e.destroySandboxExecute(ctx, strconv.FormatInt(gptr.Indirect(param.ExperimentID), 10), spaceID, executeIDs, false)
+			schedulerSpaceID := param.ExptSpaceID
+			if schedulerSpaceID <= 0 {
+				schedulerSpaceID = spaceID
+			}
+			_ = e.destroySandboxExecute(ctx, strconv.FormatInt(gptr.Indirect(param.ExperimentID), 10), schedulerSpaceID, spaceID, executeIDs, false)
 		}
 		return nil, callee, err
 	}
@@ -814,7 +884,17 @@ func (e *EvalTargetServiceImpl) destroySandboxExecuteIfNeeded(ctx context.Contex
 	executeIDs := sandboxExecuteIDsOf(ctx, record)
 	logs.CtxInfo(ctx, "[SandboxDestroy] destroying sandbox executes, record_id=%d, task_id=%s, expt_run_id=%d, execute_ids=%v",
 		record.ID, taskID, record.ExperimentRunID, executeIDs)
-	e.destroySandboxExecute(ctx, taskID, record.SpaceID, executeIDs, false)
+	_ = e.destroySandboxExecute(ctx, taskID, sandboxWorkspaceIDOf(record), record.SpaceID, executeIDs, false)
+}
+
+// sandboxWorkspaceIDOf 保留旧任务的来源空间归属，新任务使用 operator 记录的调度空间。
+func sandboxWorkspaceIDOf(record *entity.EvalTargetRecord) int64 {
+	if record.EvalTargetOutputData != nil {
+		if workspaceID, err := strconv.ParseInt(record.EvalTargetOutputData.Ext[consts.OutputDataExtKeySandboxWorkspaceID], 10, 64); err == nil && workspaceID > 0 {
+			return workspaceID
+		}
+	}
+	return sandboxRecordSchedulerSpaceID(record)
 }
 
 // extractExtraSandboxExecuteID 从 record 的 outputData.Ext 里读取额外沙箱 execute id；
@@ -937,17 +1017,22 @@ func (e *EvalTargetServiceImpl) resolveSandboxTaskIDByRunID(ctx context.Context,
 // cenk/backoff 的 backOffContext.NextBackOff 见 ctx.Done() 立即返回 Stop, 于是**第一次
 // Destroy 失败后一次都不会重试**, 整个重试形同虚设 (恰是本函数要修的那个泄漏)。
 // 与 ReportInvokeRecords 里落 record 的 persistCtx 同款处置: 剥离取消信号, 保留 logID 等值。
-func (e *EvalTargetServiceImpl) destroySandboxExecute(ctx context.Context, taskID string, spaceID int64, executeIDs []string, zombieTimeout bool) {
+func (e *EvalTargetServiceImpl) destroySandboxExecute(ctx context.Context, taskID string, spaceID, sourceSpaceID int64, executeIDs []string, zombieTimeout bool, waitForDestroy ...bool) error {
 	if e.sandboxSchedulerAdapter == nil || len(executeIDs) == 0 {
-		return
+		if len(executeIDs) > 0 && len(waitForDestroy) > 0 && waitForDestroy[0] {
+			return fmt.Errorf("sandbox scheduler unavailable")
+		}
+		return nil
 	}
-	// 按所属 task 分组: "-macvm" 后缀的 execution 属 mac_vm task, 其余属基础 sandbox task。
+	// 桌面 VM execution 按资源后缀分组，避免向基础 Linux task 销毁导致租约泄漏。
 	// 每组各自一个带重试的 destroy goroutine，避免单 taskID 只销一个、另一个泄漏。
 	byTask := make(map[string][]string, 2)
 	for _, id := range executeIDs {
 		t := taskID
 		if strings.HasSuffix(id, sandboxMacVMExecuteIDSuffix) {
 			t = taskID + sandboxMacVMTaskIDSuffix
+		} else if strings.HasSuffix(id, sandboxWindowsExecuteIDSuffix) {
+			t = taskID + sandboxWindowsTaskIDSuffix
 		}
 		byTask[t] = append(byTask[t], id)
 	}
@@ -955,10 +1040,17 @@ func (e *EvalTargetServiceImpl) destroySandboxExecute(ctx context.Context, taskI
 	destroyCtx := context.WithoutCancel(ctx)
 	for t, ids := range byTask {
 		t, ids := t, ids
+		if len(waitForDestroy) > 0 && waitForDestroy[0] {
+			if err := e.destroySandboxExecuteSync(destroyCtx, t, spaceID, sourceSpaceID, ids, zombieTimeout); err != nil {
+				return err
+			}
+			continue
+		}
 		goroutine.Go(destroyCtx, func() {
-			e.destroySandboxExecuteSync(destroyCtx, t, spaceID, ids, zombieTimeout)
+			_ = e.destroySandboxExecuteSync(destroyCtx, t, spaceID, sourceSpaceID, ids, zombieTimeout)
 		})
 	}
+	return nil
 }
 
 // destroySandboxExecuteSync 是 destroySandboxExecute 的同步本体（含重试与终局告警）。
@@ -968,46 +1060,50 @@ func (e *EvalTargetServiceImpl) destroySandboxExecute(ctx context.Context, taskI
 // 返回, 后续重试落在测试结束之后, 撞 gomock 在已完成的 *testing.T 上 Fatalf → panic
 // "Fail in goroutine after ... has completed")。同步入口让"重试到用尽"能被确定性地断言完,
 // 不留悬空 goroutine。
-func (e *EvalTargetServiceImpl) destroySandboxExecuteSync(ctx context.Context, taskID string, spaceID int64, executeIDs []string, zombieTimeout bool) {
+func (e *EvalTargetServiceImpl) destroySandboxExecuteSync(ctx context.Context, taskID string, spaceID, sourceSpaceID int64, executeIDs []string, zombieTimeout bool) error {
 	budget := e.sandboxDestroyRetryBudget
 	if budget <= 0 {
 		budget = defaultSandboxDestroyRetryBudget
 	}
-	if err := backoff.RetryWithElapsedTime(ctx, budget, func() error {
+	err := backoff.RetryWithElapsedTime(ctx, budget, func() error {
 		_, derr := e.sandboxSchedulerAdapter.Destroy(ctx, &rpc.SandboxDestroyRequest{
-			TaskID:        taskID,
-			DestroyType:   rpc.SandboxDestroyTypeExecute,
-			ExecuteIDs:    executeIDs,
-			WorkspaceID:   spaceID,
-			ZombieTimeout: zombieTimeout,
+			TaskID:            taskID,
+			DestroyType:       rpc.SandboxDestroyTypeExecute,
+			ExecuteIDs:        executeIDs,
+			WorkspaceID:       spaceID,
+			SourceWorkspaceID: sourceSpaceID,
+			ZombieTimeout:     zombieTimeout,
 		})
 		return derr
-	}); err != nil {
+	})
+	if err != nil {
 		// 重试用尽仍失败 = 沙箱确定性泄漏 + 并发名额不归还, 且没有下一次机会 (见上)。
 		// 故打 Error 而非 Warn: 它需要人介入, 不是"可能有问题"。
 		logs.CtxError(ctx, "[SandboxDestroy] destroy sandbox execute fail after retries, sandboxes may leak, task_id=%s, execute_ids=%v, err=%v",
 			taskID, executeIDs, err)
 	}
+	return err
 }
 
 // destroySandboxExtraExecute 异步 best-effort 销毁指定字符串 executeID 的沙箱执行；用于双沙箱
 // 从沙箱这类没有 int64 ID 的额外销毁点。zombieTimeout 强制 false，避免向从沙箱下发收尾命令。
-func (e *EvalTargetServiceImpl) destroySandboxExtraExecute(ctx context.Context, taskID string, spaceID int64, executeID string) {
-	e.destroySandboxExecute(ctx, taskID, spaceID, []string{executeID}, false)
+func (e *EvalTargetServiceImpl) destroySandboxExtraExecute(ctx context.Context, taskID string, spaceID, sourceSpaceID int64, executeID string, waitForDestroy ...bool) error {
+	return e.destroySandboxExecute(ctx, taskID, spaceID, sourceSpaceID, []string{executeID}, false, waitForDestroy...)
 }
 
 // TerminateAsyncRecordsAndDestroySandbox 把仍处于 AsyncInvoking 状态的 SandboxAgent EvalTargetRecord 置为 Fail，
 // 并以 best-effort 方式触发沙箱 Execute 销毁。非 SandboxAgent / 非 AsyncInvoking 的 record 会被忽略。
 // zombieTimeout=true 时，Destroy 请求会带上 SandboxAgent 收尾命令 EndCmd（含 expt_id/invoke_id）；
 // 其余场景（如手动取消）不下发 EndCmd。
-func (e *EvalTargetServiceImpl) TerminateAsyncRecordsAndDestroySandbox(ctx context.Context, spaceID int64, recordIDs []int64, errCode int32, errMessage string, zombieTimeout bool) {
+func (e *EvalTargetServiceImpl) TerminateAsyncRecordsAndDestroySandbox(ctx context.Context, spaceID int64, recordIDs []int64, errCode int32, errMessage string, zombieTimeout bool, waitForDestroy ...bool) error {
+	wait := len(waitForDestroy) > 0 && waitForDestroy[0]
 	if len(recordIDs) == 0 {
-		return
+		return nil
 	}
 	records, err := e.evalTargetRepo.ListEvalTargetRecordByIDsAndSpaceID(ctx, spaceID, recordIDs)
 	if err != nil {
 		logs.CtxWarn(ctx, "[SandboxDestroy] batch get eval target records fail, space_id=%d, err=%v", spaceID, err)
-		return
+		return err
 	}
 
 	versionIDSet := make(map[int64]struct{})
@@ -1018,7 +1114,7 @@ func (e *EvalTargetServiceImpl) TerminateAsyncRecordsAndDestroySandbox(ctx conte
 		versionIDSet[r.TargetVersionID] = struct{}{}
 	}
 	if len(versionIDSet) == 0 {
-		return
+		return nil
 	}
 	versionIDs := make([]int64, 0, len(versionIDSet))
 	for id := range versionIDSet {
@@ -1027,7 +1123,7 @@ func (e *EvalTargetServiceImpl) TerminateAsyncRecordsAndDestroySandbox(ctx conte
 	versions, err := e.evalTargetRepo.BatchGetEvalTargetVersion(ctx, spaceID, versionIDs)
 	if err != nil {
 		logs.CtxWarn(ctx, "[SandboxDestroy] batch get eval target versions fail, space_id=%d, err=%v", spaceID, err)
-		return
+		return err
 	}
 	sandboxVersionIDs := make(map[int64]struct{})
 	for _, v := range versions {
@@ -1039,7 +1135,7 @@ func (e *EvalTargetServiceImpl) TerminateAsyncRecordsAndDestroySandbox(ctx conte
 		}
 	}
 	if len(sandboxVersionIDs) == 0 {
-		return
+		return nil
 	}
 
 	taskIDCache := make(map[int64]string)
@@ -1058,43 +1154,76 @@ func (e *EvalTargetServiceImpl) TerminateAsyncRecordsAndDestroySandbox(ctx conte
 		// sandboxExecuteIDsOf 同时覆盖两种 ext 形态（完整列表 / 主 id + extra id），是 extra 单值的超集。
 		executeIDs := sandboxExecuteIDsOf(ctx, r)
 		extraExecuteID := extractExtraSandboxExecuteID(r)
+		schedulerSpaceID := sandboxWorkspaceIDOf(r)
+		destroy := func() error {
+			taskID, ok := taskIDCache[r.ExperimentRunID]
+			if !ok {
+				taskID = e.resolveSandboxTaskIDByRunID(ctx, r.ExperimentRunID)
+				taskIDCache[r.ExperimentRunID] = taskID
+			}
+			if wait && taskID == "" {
+				return fmt.Errorf("sandbox task unavailable for run %d", r.ExperimentRunID)
+			}
+			// ⚠️ 主 / 从沙箱必须**分两次**调用销毁，不能合成一次传 2 个 ExecuteIDs：
+			// commercial 侧 destroyReqDO2PO 只在 len(ExecuteIDs)==1 时才拼 zombie 收尾 EndCmd
+			// （见 infra/rpc/sandbox/sandbox_scheduler.go），合成一次会让 EndCmd 静默不下发。
+			// 主沙箱：executeIDs 里除 extra 之外的部分（通常即 record.ID），带 zombieTimeout。
+			for _, id := range executeIDs {
+				if id == extraExecuteID {
+					continue
+				}
+				if err := e.destroySandboxExecute(ctx, taskID, schedulerSpaceID, r.SpaceID, []string{id}, zombieTimeout, wait); err != nil {
+					return err
+				}
+			}
+			// 双沙箱：额外销毁从沙箱 execute，语义对齐 destroySandboxExecuteIfNeeded (success 分支)。
+			// 从沙箱 zombieTimeout 恒为 false，不需要下发 SandboxAgent EndCmd（EndCmd 只对主沙箱有意义）。
+			if extraExecuteID != "" {
+				if err := e.destroySandboxExtraExecute(ctx, taskID, schedulerSpaceID, r.SpaceID, extraExecuteID, wait); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if wait {
+			if err := destroy(); err != nil {
+				return err
+			}
+		}
 		failOutput := &entity.EvalTargetOutputData{
 			EvalTargetRunError: &entity.EvalTargetRunError{
 				Code:    errCode,
 				Message: errMessage,
 			},
 		}
-		// 保留 extra execute id 在落库的 fail record 上，便于事后审计 / 手动兜底销毁。
-		if extraExecuteID != "" {
-			failOutput.Ext = map[string]string{entity.SandboxAgentExtKeyExtraExecuteID: extraExecuteID}
+		if r.EvalTargetOutputData != nil {
+			failOutput.Ext = r.EvalTargetOutputData.Ext
+		}
+		if r.Ext["sandbox_lifecycle_version"] == "1" {
+			r.Ext["sandbox_lifecycle_phase"] = "aborted"
+		}
+		if r.EvalTargetOutputData != nil {
+			if workspaceID, ok := r.EvalTargetOutputData.Ext[consts.OutputDataExtKeySandboxWorkspaceID]; ok {
+				if failOutput.Ext == nil {
+					failOutput.Ext = make(map[string]string)
+				}
+				failOutput.Ext[consts.OutputDataExtKeySandboxWorkspaceID] = workspaceID
+			}
 		}
 		r.Status = gptr.Of(entity.EvalTargetRunStatusFail)
 		r.EvalTargetOutputData = failOutput
 		if err := e.evalTargetRepo.SaveEvalTargetRecord(ctx, r, nil); err != nil {
 			logs.CtxWarn(ctx, "[SandboxDestroy] save terminated target record fail, record_id=%d, err=%v", r.ID, err)
+			if wait {
+				return err
+			}
 		}
 
-		taskID, ok := taskIDCache[r.ExperimentRunID]
-		if !ok {
-			taskID = e.resolveSandboxTaskIDByRunID(ctx, r.ExperimentRunID)
-			taskIDCache[r.ExperimentRunID] = taskID
-		}
-		// ⚠️ 主 / 从沙箱必须**分两次**调用销毁，不能合成一次传 2 个 ExecuteIDs：
-		// commercial 侧 destroyReqDO2PO 只在 len(ExecuteIDs)==1 时才拼 zombie 收尾 EndCmd
-		// （见 infra/rpc/sandbox/sandbox_scheduler.go），合成一次会让 EndCmd 静默不下发。
-		// 主沙箱：executeIDs 里除 extra 之外的部分（通常即 record.ID），带 zombieTimeout。
-		for _, id := range executeIDs {
-			if id == extraExecuteID {
-				continue
-			}
-			e.destroySandboxExecute(ctx, taskID, r.SpaceID, []string{id}, zombieTimeout)
-		}
-		// 双沙箱：额外销毁从沙箱 execute，语义对齐 destroySandboxExecuteIfNeeded (success 分支)。
-		// 从沙箱 zombieTimeout 恒为 false，不需要下发 SandboxAgent EndCmd（EndCmd 只对主沙箱有意义）。
-		if extraExecuteID != "" {
-			e.destroySandboxExtraExecute(ctx, taskID, r.SpaceID, extraExecuteID)
+		if !wait {
+			_ = destroy()
 		}
 	}
+	return nil
 }
 
 // sandboxStatusCheckConcurrency 单次 sweep 内并发调 sandbox.Get 的上限，避免打爆下游。
@@ -1205,7 +1334,7 @@ func (e *EvalTargetServiceImpl) CheckSandboxTerminated(ctx context.Context, spac
 			var anyTerminal bool
 			labelParts := make([]string, 0, len(executeIDs))
 			for _, eid := range executeIDs {
-				terminal, status := e.querySandboxTerminalStatus(ctx, eid, spaceID, r.ID, sideForExecuteID(eid, r.ID))
+				terminal, status := e.querySandboxTerminalStatus(ctx, eid, sandboxWorkspaceIDOf(r), r.ID, sideForExecuteID(eid, r.ID))
 				if terminal {
 					anyTerminal = true
 					labelParts = append(labelParts, sandboxStatusText(status)+" ("+sideForExecuteID(eid, r.ID)+")")
@@ -1257,6 +1386,8 @@ func sideForExecuteID(id string, recordID int64) string {
 	switch {
 	case id == strconv.FormatInt(recordID, 10):
 		return "main"
+	case strings.HasSuffix(id, sandboxWindowsExecuteIDSuffix):
+		return "windows"
 	case strings.HasSuffix(id, "-macvm"):
 		return "mac_vm"
 	case strings.HasSuffix(id, "-orch"):
@@ -1316,6 +1447,10 @@ func (e *EvalTargetServiceImpl) ReportInvokeRecords(ctx context.Context, param *
 			param.RecordID, param.SpaceID, status, entity.EvalTargetRunStatusAsyncInvoking)
 		return errorx.NewByCode(errno.CommonBadRequestCode, errorx.WithExtraMsg(fmt.Sprintf("unexpected target result status %d", status)))
 	}
+	// 调度空间只能来自执行时保存的元数据，旧记录也不能由回调新增该字段。
+	if param.OutputData != nil && (record.EvalTargetOutputData == nil || record.EvalTargetOutputData.Ext[consts.OutputDataExtKeySandboxWorkspaceID] == "") {
+		delete(param.OutputData.Ext, consts.OutputDataExtKeySandboxWorkspaceID)
+	}
 	if record.EvalTargetOutputData != nil && len(record.EvalTargetOutputData.Ext) > 0 {
 		if param.OutputData == nil {
 			param.OutputData = &entity.EvalTargetOutputData{}
@@ -1355,7 +1490,7 @@ func (e *EvalTargetServiceImpl) ReportInvokeRecords(ctx context.Context, param *
 	//		record.TargetID, record.TargetVersionID, record.ID, err)
 	// }
 
-	recordTrajectory := func() error {
+	recordTrajectory := func(extractCtx context.Context) error {
 		var sms *int64
 		// 优先用「请求发起时间」作为抽取 trajectory 的时间下界;它比 record.BaseInfo.CreatedAt(异步返回后才 stamp)
 		// 更早,避免漏掉请求发起到返回之间的 span。为 0(未透传)时回退到 CreatedAt,保持向前兼容。
@@ -1364,7 +1499,7 @@ func (e *EvalTargetServiceImpl) ReportInvokeRecords(ctx context.Context, param *
 		} else if record.BaseInfo != nil {
 			sms = record.BaseInfo.CreatedAt
 		}
-		trajectory, err := e.ExtractTrajectory(ctx, param.SpaceID, record.TraceID, sms)
+		trajectory, err := e.ExtractTrajectory(extractCtx, param.SpaceID, record.TraceID, sms)
 		if err != nil {
 			return errorx.Wrapf(err, "ExtractTrajectory fail, space_id: %v, trace_id: %v", param.SpaceID, record.TraceID)
 		}
@@ -1378,20 +1513,35 @@ func (e *EvalTargetServiceImpl) ReportInvokeRecords(ctx context.Context, param *
 		if od.OutputFields == nil {
 			od.OutputFields = map[string]*entity.Content{}
 		}
-		od.OutputFields[consts.EvalTargetOutputFieldKeyTrajectory] = trajectory.ToContent(ctx)
+		od.OutputFields[consts.EvalTargetOutputFieldKeyTrajectory] = trajectory.ToContent(extractCtx)
 		updateRec := &entity.EvalTargetRecord{
 			ID:                   record.ID,
 			TraceID:              record.TraceID,
 			EvalTargetOutputData: od,
 		}
-		return e.evalTargetRepo.UpdateEvalTargetRecord(ctx, updateRec, nil)
+		return e.evalTargetRepo.UpdateEvalTargetRecord(extractCtx, updateRec, nil)
 	}
 
 	if param.EnableExtractTrajectory == nil || *param.EnableExtractTrajectory {
-		goroutine.Go(ctx, func() {
-			time.Sleep(e.configer.GetTargetTrajectoryConf(ctx).GetExtractInterval(param.SpaceID))
-			if err := recordTrajectory(); err != nil {
-				logs.CtxError(ctx, "extract and record trajectory fail, record_id: %v, err: %v", record.ID, err)
+		backgroundCtx := context.WithoutCancel(ctx)
+		goroutine.Go(backgroundCtx, func() {
+			extractInterval := e.configer.GetTargetTrajectoryConf(backgroundCtx).GetExtractInterval(param.SpaceID)
+			retryInterval := e.trajectoryRetryInterval
+			if retryInterval <= 0 {
+				retryInterval = defaultTrajectoryRetryInterval
+			}
+			// 等待期(extractInterval)在 backgroundCtx 上先睡完, 不占用抽取+落库的工作预算; 否则 extractInterval
+			// 较大时会把 extractCtx 预算耗掉, 使重试的最后一次 ListTrajectory 拿到近乎 0 的剩余而 timeout=0s。
+			timer := time.NewTimer(extractInterval)
+			<-timer.C
+			// 工作预算独立于等待期, 且必须覆盖每一次 RPC(attempts 次)+ 重试间隔(attempts-1 次)+ 一次落库,
+			// 不能只算重试间隔——那样没给 RPC 本身留时间。
+			workBudget := time.Duration(trajectoryExtractAttempts)*trajectoryListPerAttemptTimeout +
+				time.Duration(trajectoryExtractAttempts-1)*retryInterval + evalTargetRecordPersistTimeout
+			extractCtx, cancel := context.WithTimeout(backgroundCtx, workBudget)
+			defer cancel()
+			if err := recordTrajectory(extractCtx); err != nil {
+				logs.CtxError(backgroundCtx, "extract and record trajectory fail, record_id: %v, err: %v", record.ID, err)
 			}
 		})
 	}

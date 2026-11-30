@@ -20845,6 +20845,20 @@ func (p *SubmitExperimentOApiRequest) FastRead(buf []byte) (int, error) {
 			break
 		}
 		switch fieldId {
+		case 52:
+			if fieldTypeId == thrift.STRUCT {
+				l, err = p.FastReadField52(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				l, err = p.FastReadField1(buf[offset:])
@@ -21125,6 +21139,20 @@ func (p *SubmitExperimentOApiRequest) FastRead(buf []byte) (int, error) {
 					goto SkipFieldError
 				}
 			}
+		case 101:
+			if fieldTypeId == thrift.MAP {
+				l, err = p.FastReadField101(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
 		case 102:
 			if fieldTypeId == thrift.I64 {
 				l, err = p.FastReadField102(buf[offset:])
@@ -21183,6 +21211,18 @@ ReadFieldError:
 	return offset, thrift.PrependError(fmt.Sprintf("%T read field %d '%s' error: ", p, fieldId, fieldIDToName_SubmitExperimentOApiRequest[fieldId]), err)
 SkipFieldError:
 	return offset, thrift.PrependError(fmt.Sprintf("%T field %d skip type %d error: ", p, fieldId, fieldTypeId), err)
+}
+
+func (p *SubmitExperimentOApiRequest) FastReadField52(buf []byte) (int, error) {
+	offset := 0
+	_field := experiment.NewVerificationConfig()
+	if l, err := _field.FastRead(buf[offset:]); err != nil {
+		return offset, err
+	} else {
+		offset += l
+	}
+	p.VerificationConfig = _field
+	return offset, nil
 }
 
 func (p *SubmitExperimentOApiRequest) FastReadField1(buf []byte) (int, error) {
@@ -21502,6 +21542,38 @@ func (p *SubmitExperimentOApiRequest) FastReadField100(buf []byte) (int, error) 
 	return offset, nil
 }
 
+func (p *SubmitExperimentOApiRequest) FastReadField101(buf []byte) (int, error) {
+	offset := 0
+
+	_, _, size, l, err := thrift.Binary.ReadMapBegin(buf[offset:])
+	offset += l
+	if err != nil {
+		return offset, err
+	}
+	_field := make(map[string]string, size)
+	for i := 0; i < size; i++ {
+		var _key string
+		if v, l, err := thrift.Binary.ReadString(buf[offset:]); err != nil {
+			return offset, err
+		} else {
+			offset += l
+			_key = v
+		}
+
+		var _val string
+		if v, l, err := thrift.Binary.ReadString(buf[offset:]); err != nil {
+			return offset, err
+		} else {
+			offset += l
+			_val = v
+		}
+
+		_field[_key] = _val
+	}
+	p.RunnerEnvs = _field
+	return offset, nil
+}
+
 func (p *SubmitExperimentOApiRequest) FastReadField102(buf []byte) (int, error) {
 	offset := 0
 
@@ -21553,6 +21625,7 @@ func (p *SubmitExperimentOApiRequest) FastWriteNocopy(buf []byte, w thrift.Nocop
 		offset += p.fastWriteField46(buf[offset:], w)
 		offset += p.fastWriteField60(buf[offset:], w)
 		offset += p.fastWriteField102(buf[offset:], w)
+		offset += p.fastWriteField52(buf[offset:], w)
 		offset += p.fastWriteField2(buf[offset:], w)
 		offset += p.fastWriteField3(buf[offset:], w)
 		offset += p.fastWriteField4(buf[offset:], w)
@@ -21568,6 +21641,7 @@ func (p *SubmitExperimentOApiRequest) FastWriteNocopy(buf []byte, w thrift.Nocop
 		offset += p.fastWriteField61(buf[offset:], w)
 		offset += p.fastWriteField62(buf[offset:], w)
 		offset += p.fastWriteField100(buf[offset:], w)
+		offset += p.fastWriteField101(buf[offset:], w)
 		offset += p.fastWriteField254(buf[offset:], w)
 		offset += p.fastWriteField255(buf[offset:], w)
 	}
@@ -21578,6 +21652,7 @@ func (p *SubmitExperimentOApiRequest) FastWriteNocopy(buf []byte, w thrift.Nocop
 func (p *SubmitExperimentOApiRequest) BLength() int {
 	l := 0
 	if p != nil {
+		l += p.field52Length()
 		l += p.field1Length()
 		l += p.field2Length()
 		l += p.field3Length()
@@ -21598,12 +21673,22 @@ func (p *SubmitExperimentOApiRequest) BLength() int {
 		l += p.field61Length()
 		l += p.field62Length()
 		l += p.field100Length()
+		l += p.field101Length()
 		l += p.field102Length()
 		l += p.field254Length()
 		l += p.field255Length()
 	}
 	l += thrift.Binary.FieldStopLength()
 	return l
+}
+
+func (p *SubmitExperimentOApiRequest) fastWriteField52(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetVerificationConfig() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.STRUCT, 52)
+		offset += p.VerificationConfig.FastWriteNocopy(buf[offset:], w)
+	}
+	return offset
 }
 
 func (p *SubmitExperimentOApiRequest) fastWriteField1(buf []byte, w thrift.NocopyWriter) int {
@@ -21815,6 +21900,23 @@ func (p *SubmitExperimentOApiRequest) fastWriteField100(buf []byte, w thrift.Noc
 	return offset
 }
 
+func (p *SubmitExperimentOApiRequest) fastWriteField101(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetRunnerEnvs() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.MAP, 101)
+		mapBeginOffset := offset
+		offset += thrift.Binary.MapBeginLength()
+		var length int
+		for k, v := range p.RunnerEnvs {
+			length++
+			offset += thrift.Binary.WriteStringNocopy(buf[offset:], w, k)
+			offset += thrift.Binary.WriteStringNocopy(buf[offset:], w, v)
+		}
+		thrift.Binary.WriteMapBegin(buf[mapBeginOffset:], thrift.STRING, thrift.STRING, length)
+	}
+	return offset
+}
+
 func (p *SubmitExperimentOApiRequest) fastWriteField102(buf []byte, w thrift.NocopyWriter) int {
 	offset := 0
 	if p.IsSetRefGroupExperimentID() {
@@ -21840,6 +21942,15 @@ func (p *SubmitExperimentOApiRequest) fastWriteField255(buf []byte, w thrift.Noc
 		offset += p.Base.FastWriteNocopy(buf[offset:], w)
 	}
 	return offset
+}
+
+func (p *SubmitExperimentOApiRequest) field52Length() int {
+	l := 0
+	if p.IsSetVerificationConfig() {
+		l += thrift.Binary.FieldBeginLength()
+		l += p.VerificationConfig.BLength()
+	}
+	return l
 }
 
 func (p *SubmitExperimentOApiRequest) field1Length() int {
@@ -22040,6 +22151,21 @@ func (p *SubmitExperimentOApiRequest) field100Length() int {
 	return l
 }
 
+func (p *SubmitExperimentOApiRequest) field101Length() int {
+	l := 0
+	if p.IsSetRunnerEnvs() {
+		l += thrift.Binary.FieldBeginLength()
+		l += thrift.Binary.MapBeginLength()
+		for k, v := range p.RunnerEnvs {
+			_, _ = k, v
+
+			l += thrift.Binary.StringLengthNocopy(k)
+			l += thrift.Binary.StringLengthNocopy(v)
+		}
+	}
+	return l
+}
+
 func (p *SubmitExperimentOApiRequest) field102Length() int {
 	l := 0
 	if p.IsSetRefGroupExperimentID() {
@@ -22072,6 +22198,15 @@ func (p *SubmitExperimentOApiRequest) DeepCopy(s interface{}) error {
 	if !ok {
 		return fmt.Errorf("%T's type not matched %T", s, p)
 	}
+
+	var _verificationConfig *experiment.VerificationConfig
+	if src.VerificationConfig != nil {
+		_verificationConfig = &experiment.VerificationConfig{}
+		if err := _verificationConfig.DeepCopy(src.VerificationConfig); err != nil {
+			return err
+		}
+	}
+	p.VerificationConfig = _verificationConfig
 
 	if src.WorkspaceID != nil {
 		tmp := *src.WorkspaceID
@@ -22249,6 +22384,23 @@ func (p *SubmitExperimentOApiRequest) DeepCopy(s interface{}) error {
 			}
 
 			p.Ext[_key] = _val
+		}
+	}
+
+	if src.RunnerEnvs != nil {
+		p.RunnerEnvs = make(map[string]string, len(src.RunnerEnvs))
+		for key, val := range src.RunnerEnvs {
+			var _key string
+			if key != "" {
+				_key = kutils.StringDeepCopy(key)
+			}
+
+			var _val string
+			if val != "" {
+				_val = kutils.StringDeepCopy(val)
+			}
+
+			p.RunnerEnvs[_key] = _val
 		}
 	}
 
@@ -29215,6 +29367,20 @@ func (p *RetryExperimentOApiRequest) FastRead(buf []byte) (int, error) {
 					goto SkipFieldError
 				}
 			}
+		case 5:
+			if fieldTypeId == thrift.I64 {
+				l, err = p.FastReadField5(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
 		case 100:
 			if fieldTypeId == thrift.MAP {
 				l, err = p.FastReadField100(buf[offset:])
@@ -29327,6 +29493,20 @@ func (p *RetryExperimentOApiRequest) FastReadField4(buf []byte) (int, error) {
 	return offset, nil
 }
 
+func (p *RetryExperimentOApiRequest) FastReadField5(buf []byte) (int, error) {
+	offset := 0
+
+	var _field *int64
+	if v, l, err := thrift.Binary.ReadI64(buf[offset:]); err != nil {
+		return offset, err
+	} else {
+		offset += l
+		_field = &v
+	}
+	p.ExpectedRunID = _field
+	return offset, nil
+}
+
 func (p *RetryExperimentOApiRequest) FastReadField100(buf []byte) (int, error) {
 	offset := 0
 
@@ -29380,6 +29560,7 @@ func (p *RetryExperimentOApiRequest) FastWriteNocopy(buf []byte, w thrift.Nocopy
 	if p != nil {
 		offset += p.fastWriteField1(buf[offset:], w)
 		offset += p.fastWriteField2(buf[offset:], w)
+		offset += p.fastWriteField5(buf[offset:], w)
 		offset += p.fastWriteField3(buf[offset:], w)
 		offset += p.fastWriteField4(buf[offset:], w)
 		offset += p.fastWriteField100(buf[offset:], w)
@@ -29396,6 +29577,7 @@ func (p *RetryExperimentOApiRequest) BLength() int {
 		l += p.field2Length()
 		l += p.field3Length()
 		l += p.field4Length()
+		l += p.field5Length()
 		l += p.field100Length()
 		l += p.field255Length()
 	}
@@ -29442,6 +29624,15 @@ func (p *RetryExperimentOApiRequest) fastWriteField4(buf []byte, w thrift.Nocopy
 			offset += thrift.Binary.WriteI64(buf[offset:], v)
 		}
 		thrift.Binary.WriteListBegin(buf[listBeginOffset:], thrift.I64, length)
+	}
+	return offset
+}
+
+func (p *RetryExperimentOApiRequest) fastWriteField5(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetExpectedRunID() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.I64, 5)
+		offset += thrift.Binary.WriteI64(buf[offset:], *p.ExpectedRunID)
 	}
 	return offset
 }
@@ -29510,6 +29701,15 @@ func (p *RetryExperimentOApiRequest) field4Length() int {
 	return l
 }
 
+func (p *RetryExperimentOApiRequest) field5Length() int {
+	l := 0
+	if p.IsSetExpectedRunID() {
+		l += thrift.Binary.FieldBeginLength()
+		l += thrift.Binary.I64Length()
+	}
+	return l
+}
+
 func (p *RetryExperimentOApiRequest) field100Length() int {
 	l := 0
 	if p.IsSetExt() {
@@ -29562,6 +29762,11 @@ func (p *RetryExperimentOApiRequest) DeepCopy(s interface{}) error {
 			_elem = elem
 			p.ItemIds = append(p.ItemIds, _elem)
 		}
+	}
+
+	if src.ExpectedRunID != nil {
+		tmp := *src.ExpectedRunID
+		p.ExpectedRunID = &tmp
 	}
 
 	if src.Ext != nil {
@@ -29903,6 +30108,48 @@ func (p *RetryExperimentOpenAPIData) FastRead(buf []byte) (int, error) {
 					goto SkipFieldError
 				}
 			}
+		case 5:
+			if fieldTypeId == thrift.I32 {
+				l, err = p.FastReadField5(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
+		case 6:
+			if fieldTypeId == thrift.LIST {
+				l, err = p.FastReadField6(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
+		case 7:
+			if fieldTypeId == thrift.I64 {
+				l, err = p.FastReadField7(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
 		default:
 			l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
 			offset += l
@@ -29935,6 +30182,59 @@ func (p *RetryExperimentOpenAPIData) FastReadField3(buf []byte) (int, error) {
 	return offset, nil
 }
 
+func (p *RetryExperimentOpenAPIData) FastReadField5(buf []byte) (int, error) {
+	offset := 0
+
+	var _field *int32
+	if v, l, err := thrift.Binary.ReadI32(buf[offset:]); err != nil {
+		return offset, err
+	} else {
+		offset += l
+		_field = &v
+	}
+	p.AcceptedCount = _field
+	return offset, nil
+}
+
+func (p *RetryExperimentOpenAPIData) FastReadField6(buf []byte) (int, error) {
+	offset := 0
+
+	_, size, l, err := thrift.Binary.ReadListBegin(buf[offset:])
+	offset += l
+	if err != nil {
+		return offset, err
+	}
+	_field := make([]*experiment.RetryRejectedItem, 0, size)
+	values := make([]experiment.RetryRejectedItem, size)
+	for i := 0; i < size; i++ {
+		_elem := &values[i]
+		_elem.InitDefault()
+		if l, err := _elem.FastRead(buf[offset:]); err != nil {
+			return offset, err
+		} else {
+			offset += l
+		}
+
+		_field = append(_field, _elem)
+	}
+	p.RejectedItems = _field
+	return offset, nil
+}
+
+func (p *RetryExperimentOpenAPIData) FastReadField7(buf []byte) (int, error) {
+	offset := 0
+
+	var _field *int64
+	if v, l, err := thrift.Binary.ReadI64(buf[offset:]); err != nil {
+		return offset, err
+	} else {
+		offset += l
+		_field = &v
+	}
+	p.SnapshotAtMs = _field
+	return offset, nil
+}
+
 func (p *RetryExperimentOpenAPIData) FastWrite(buf []byte) int {
 	return p.FastWriteNocopy(buf, nil)
 }
@@ -29943,6 +30243,9 @@ func (p *RetryExperimentOpenAPIData) FastWriteNocopy(buf []byte, w thrift.Nocopy
 	offset := 0
 	if p != nil {
 		offset += p.fastWriteField3(buf[offset:], w)
+		offset += p.fastWriteField5(buf[offset:], w)
+		offset += p.fastWriteField7(buf[offset:], w)
+		offset += p.fastWriteField6(buf[offset:], w)
 	}
 	offset += thrift.Binary.WriteFieldStop(buf[offset:])
 	return offset
@@ -29952,6 +30255,9 @@ func (p *RetryExperimentOpenAPIData) BLength() int {
 	l := 0
 	if p != nil {
 		l += p.field3Length()
+		l += p.field5Length()
+		l += p.field6Length()
+		l += p.field7Length()
 	}
 	l += thrift.Binary.FieldStopLength()
 	return l
@@ -29966,9 +30272,74 @@ func (p *RetryExperimentOpenAPIData) fastWriteField3(buf []byte, w thrift.Nocopy
 	return offset
 }
 
+func (p *RetryExperimentOpenAPIData) fastWriteField5(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetAcceptedCount() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.I32, 5)
+		offset += thrift.Binary.WriteI32(buf[offset:], *p.AcceptedCount)
+	}
+	return offset
+}
+
+func (p *RetryExperimentOpenAPIData) fastWriteField6(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetRejectedItems() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.LIST, 6)
+		listBeginOffset := offset
+		offset += thrift.Binary.ListBeginLength()
+		var length int
+		for _, v := range p.RejectedItems {
+			length++
+			offset += v.FastWriteNocopy(buf[offset:], w)
+		}
+		thrift.Binary.WriteListBegin(buf[listBeginOffset:], thrift.STRUCT, length)
+	}
+	return offset
+}
+
+func (p *RetryExperimentOpenAPIData) fastWriteField7(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetSnapshotAtMs() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.I64, 7)
+		offset += thrift.Binary.WriteI64(buf[offset:], *p.SnapshotAtMs)
+	}
+	return offset
+}
+
 func (p *RetryExperimentOpenAPIData) field3Length() int {
 	l := 0
 	if p.IsSetRunID() {
+		l += thrift.Binary.FieldBeginLength()
+		l += thrift.Binary.I64Length()
+	}
+	return l
+}
+
+func (p *RetryExperimentOpenAPIData) field5Length() int {
+	l := 0
+	if p.IsSetAcceptedCount() {
+		l += thrift.Binary.FieldBeginLength()
+		l += thrift.Binary.I32Length()
+	}
+	return l
+}
+
+func (p *RetryExperimentOpenAPIData) field6Length() int {
+	l := 0
+	if p.IsSetRejectedItems() {
+		l += thrift.Binary.FieldBeginLength()
+		l += thrift.Binary.ListBeginLength()
+		for _, v := range p.RejectedItems {
+			_ = v
+			l += v.BLength()
+		}
+	}
+	return l
+}
+
+func (p *RetryExperimentOpenAPIData) field7Length() int {
+	l := 0
+	if p.IsSetSnapshotAtMs() {
 		l += thrift.Binary.FieldBeginLength()
 		l += thrift.Binary.I64Length()
 	}
@@ -29984,6 +30355,31 @@ func (p *RetryExperimentOpenAPIData) DeepCopy(s interface{}) error {
 	if src.RunID != nil {
 		tmp := *src.RunID
 		p.RunID = &tmp
+	}
+
+	if src.AcceptedCount != nil {
+		tmp := *src.AcceptedCount
+		p.AcceptedCount = &tmp
+	}
+
+	if src.RejectedItems != nil {
+		p.RejectedItems = make([]*experiment.RetryRejectedItem, 0, len(src.RejectedItems))
+		for _, elem := range src.RejectedItems {
+			var _elem *experiment.RetryRejectedItem
+			if elem != nil {
+				_elem = &experiment.RetryRejectedItem{}
+				if err := _elem.DeepCopy(elem); err != nil {
+					return err
+				}
+			}
+
+			p.RejectedItems = append(p.RejectedItems, _elem)
+		}
+	}
+
+	if src.SnapshotAtMs != nil {
+		tmp := *src.SnapshotAtMs
+		p.SnapshotAtMs = &tmp
 	}
 
 	return nil
@@ -45013,6 +45409,20 @@ func (p *CreateExptTemplateOApiRequest) FastRead(buf []byte) (int, error) {
 			break
 		}
 		switch fieldId {
+		case 25:
+			if fieldTypeId == thrift.STRUCT {
+				l, err = p.FastReadField25(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				l, err = p.FastReadField1(buf[offset:])
@@ -45171,6 +45581,18 @@ SkipFieldError:
 	return offset, thrift.PrependError(fmt.Sprintf("%T field %d skip type %d error: ", p, fieldId, fieldTypeId), err)
 }
 
+func (p *CreateExptTemplateOApiRequest) FastReadField25(buf []byte) (int, error) {
+	offset := 0
+	_field := experiment.NewVerificationConfig()
+	if l, err := _field.FastRead(buf[offset:]); err != nil {
+		return offset, err
+	} else {
+		offset += l
+	}
+	p.VerificationConfig = _field
+	return offset, nil
+}
+
 func (p *CreateExptTemplateOApiRequest) FastReadField1(buf []byte) (int, error) {
 	offset := 0
 
@@ -45307,6 +45729,7 @@ func (p *CreateExptTemplateOApiRequest) FastWriteNocopy(buf []byte, w thrift.Noc
 		offset += p.fastWriteField1(buf[offset:], w)
 		offset += p.fastWriteField21(buf[offset:], w)
 		offset += p.fastWriteField22(buf[offset:], w)
+		offset += p.fastWriteField25(buf[offset:], w)
 		offset += p.fastWriteField2(buf[offset:], w)
 		offset += p.fastWriteField3(buf[offset:], w)
 		offset += p.fastWriteField4(buf[offset:], w)
@@ -45322,6 +45745,7 @@ func (p *CreateExptTemplateOApiRequest) FastWriteNocopy(buf []byte, w thrift.Noc
 func (p *CreateExptTemplateOApiRequest) BLength() int {
 	l := 0
 	if p != nil {
+		l += p.field25Length()
 		l += p.field1Length()
 		l += p.field2Length()
 		l += p.field3Length()
@@ -45335,6 +45759,15 @@ func (p *CreateExptTemplateOApiRequest) BLength() int {
 	}
 	l += thrift.Binary.FieldStopLength()
 	return l
+}
+
+func (p *CreateExptTemplateOApiRequest) fastWriteField25(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetVerificationConfig() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.STRUCT, 25)
+		offset += p.VerificationConfig.FastWriteNocopy(buf[offset:], w)
+	}
+	return offset
 }
 
 func (p *CreateExptTemplateOApiRequest) fastWriteField1(buf []byte, w thrift.NocopyWriter) int {
@@ -45425,6 +45858,15 @@ func (p *CreateExptTemplateOApiRequest) fastWriteField255(buf []byte, w thrift.N
 		offset += p.Base.FastWriteNocopy(buf[offset:], w)
 	}
 	return offset
+}
+
+func (p *CreateExptTemplateOApiRequest) field25Length() int {
+	l := 0
+	if p.IsSetVerificationConfig() {
+		l += thrift.Binary.FieldBeginLength()
+		l += p.VerificationConfig.BLength()
+	}
+	return l
 }
 
 func (p *CreateExptTemplateOApiRequest) field1Length() int {
@@ -45522,6 +45964,15 @@ func (p *CreateExptTemplateOApiRequest) DeepCopy(s interface{}) error {
 	if !ok {
 		return fmt.Errorf("%T's type not matched %T", s, p)
 	}
+
+	var _verificationConfig *experiment.VerificationConfig
+	if src.VerificationConfig != nil {
+		_verificationConfig = &experiment.VerificationConfig{}
+		if err := _verificationConfig.DeepCopy(src.VerificationConfig); err != nil {
+			return err
+		}
+	}
+	p.VerificationConfig = _verificationConfig
 
 	if src.WorkspaceID != nil {
 		tmp := *src.WorkspaceID
@@ -47483,6 +47934,20 @@ func (p *UpdateExptTemplateOApiRequest) FastRead(buf []byte) (int, error) {
 			break
 		}
 		switch fieldId {
+		case 25:
+			if fieldTypeId == thrift.STRUCT {
+				l, err = p.FastReadField25(buf[offset:])
+				offset += l
+				if err != nil {
+					goto ReadFieldError
+				}
+			} else {
+				l, err = thrift.Binary.Skip(buf[offset:], fieldTypeId)
+				offset += l
+				if err != nil {
+					goto SkipFieldError
+				}
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				l, err = p.FastReadField1(buf[offset:])
@@ -47655,6 +48120,18 @@ SkipFieldError:
 	return offset, thrift.PrependError(fmt.Sprintf("%T field %d skip type %d error: ", p, fieldId, fieldTypeId), err)
 }
 
+func (p *UpdateExptTemplateOApiRequest) FastReadField25(buf []byte) (int, error) {
+	offset := 0
+	_field := experiment.NewVerificationConfig()
+	if l, err := _field.FastRead(buf[offset:]); err != nil {
+		return offset, err
+	} else {
+		offset += l
+	}
+	p.VerificationConfig = _field
+	return offset, nil
+}
+
 func (p *UpdateExptTemplateOApiRequest) FastReadField1(buf []byte) (int, error) {
 	offset := 0
 
@@ -47806,6 +48283,7 @@ func (p *UpdateExptTemplateOApiRequest) FastWriteNocopy(buf []byte, w thrift.Noc
 		offset += p.fastWriteField2(buf[offset:], w)
 		offset += p.fastWriteField21(buf[offset:], w)
 		offset += p.fastWriteField22(buf[offset:], w)
+		offset += p.fastWriteField25(buf[offset:], w)
 		offset += p.fastWriteField3(buf[offset:], w)
 		offset += p.fastWriteField4(buf[offset:], w)
 		offset += p.fastWriteField5(buf[offset:], w)
@@ -47821,6 +48299,7 @@ func (p *UpdateExptTemplateOApiRequest) FastWriteNocopy(buf []byte, w thrift.Noc
 func (p *UpdateExptTemplateOApiRequest) BLength() int {
 	l := 0
 	if p != nil {
+		l += p.field25Length()
 		l += p.field1Length()
 		l += p.field2Length()
 		l += p.field3Length()
@@ -47835,6 +48314,15 @@ func (p *UpdateExptTemplateOApiRequest) BLength() int {
 	}
 	l += thrift.Binary.FieldStopLength()
 	return l
+}
+
+func (p *UpdateExptTemplateOApiRequest) fastWriteField25(buf []byte, w thrift.NocopyWriter) int {
+	offset := 0
+	if p.IsSetVerificationConfig() {
+		offset += thrift.Binary.WriteFieldBegin(buf[offset:], thrift.STRUCT, 25)
+		offset += p.VerificationConfig.FastWriteNocopy(buf[offset:], w)
+	}
+	return offset
 }
 
 func (p *UpdateExptTemplateOApiRequest) fastWriteField1(buf []byte, w thrift.NocopyWriter) int {
@@ -47934,6 +48422,15 @@ func (p *UpdateExptTemplateOApiRequest) fastWriteField255(buf []byte, w thrift.N
 		offset += p.Base.FastWriteNocopy(buf[offset:], w)
 	}
 	return offset
+}
+
+func (p *UpdateExptTemplateOApiRequest) field25Length() int {
+	l := 0
+	if p.IsSetVerificationConfig() {
+		l += thrift.Binary.FieldBeginLength()
+		l += p.VerificationConfig.BLength()
+	}
+	return l
 }
 
 func (p *UpdateExptTemplateOApiRequest) field1Length() int {
@@ -48040,6 +48537,15 @@ func (p *UpdateExptTemplateOApiRequest) DeepCopy(s interface{}) error {
 	if !ok {
 		return fmt.Errorf("%T's type not matched %T", s, p)
 	}
+
+	var _verificationConfig *experiment.VerificationConfig
+	if src.VerificationConfig != nil {
+		_verificationConfig = &experiment.VerificationConfig{}
+		if err := _verificationConfig.DeepCopy(src.VerificationConfig); err != nil {
+			return err
+		}
+	}
+	p.VerificationConfig = _verificationConfig
 
 	if src.TemplateID != nil {
 		tmp := *src.TemplateID

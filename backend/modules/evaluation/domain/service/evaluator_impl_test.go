@@ -3334,7 +3334,10 @@ func TestEvaluatorServiceImpl_AsyncRunEvaluator(t *testing.T) {
 				mockIDGen.EXPECT().GenID(gomock.Any()).Return(int64(999), nil)
 				mockEvalAsyncRepo.EXPECT().SetEvalAsyncCtx(gomock.Any(), "evaluator:999", gomock.Any()).Return(nil)
 				mockEvaluatorSourceService.EXPECT().AsyncRun(gomock.Any(), agentEvaluatorDO, req.InputData, req.EvaluatorRunConf, req.SpaceID, int64(999)).
-					Return(map[string]string{"async": "1"}, "trace-1", nil)
+					DoAndReturn(func(providerCtx context.Context, _ *entity.Evaluator, _ *entity.EvaluatorInputData, _ *entity.EvaluatorRunConfig, _, _ int64) (map[string]string, string, error) {
+						assert.Equal(t, req.SpaceID, contexts.CtxExptSpaceID(providerCtx))
+						return map[string]string{"async": "1"}, "trace-1", nil
+					})
 				mockEvaluatorRecordRepo.EXPECT().CreateEvaluatorRecord(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, record *entity.EvaluatorRecord) error {
 						assert.Equal(t, int64(999), record.ID)
@@ -3405,6 +3408,97 @@ func TestEvaluatorServiceImpl_AsyncRunEvaluator(t *testing.T) {
 	}
 }
 
+func TestEvaluatorServiceImpl_AsyncRunEvaluator_ExptSpace(t *testing.T) {
+	t.Parallel()
+
+	const resourceSpaceID int64 = 111
+	for _, tc := range []struct {
+		name        string
+		exptSpaceID int64
+	}{
+		{name: "same space", exptSpaceID: resourceSpaceID},
+		{name: "shared evaluator", exptSpaceID: 222},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			evaluatorRepo := repomocks.NewMockIEvaluatorRepo(ctrl)
+			limiter := repomocks.NewMockRateLimiter(ctrl)
+			plainLimiter := repomocks.NewMockIPlainRateLimiter(ctrl)
+			idGenerator := idgenmocks.NewMockIIDGenerator(ctrl)
+			recordRepo := repomocks.NewMockIEvaluatorRecordRepo(ctrl)
+			asyncRepo := repomocks.NewMockIEvalAsyncRepo(ctrl)
+			source := mocks.NewMockEvaluatorSourceService(ctrl)
+			evaluatorDO := &entity.Evaluator{
+				ID:            100,
+				SpaceID:       resourceSpaceID,
+				EvaluatorType: entity.EvaluatorTypeAgent,
+				AgentEvaluatorVersion: &entity.AgentEvaluatorVersion{
+					ID: 101, EvaluatorID: 100, SpaceID: resourceSpaceID,
+				},
+			}
+			req := &entity.AsyncRunEvaluatorRequest{
+				SpaceID:            tc.exptSpaceID,
+				EvaluatorVersionID: 101,
+				ExperimentID:       901,
+				InputData: &entity.EvaluatorInputData{
+					Ext: map[string]string{"caller_space_id": "333"},
+				},
+				Ext: map[string]string{"note": "keep"},
+			}
+			if tc.exptSpaceID != resourceSpaceID {
+				req.SharedOption = &entity.SharedResourceOption{
+					IsShared: true, SourceSpaceID: gptr.Of(resourceSpaceID),
+				}
+			}
+			parentCtx := contexts.WithCtxExptSpaceID(contexts.WithCtxWriteDB(context.Background()), 999)
+			evaluatorRepo.EXPECT().BatchGetEvaluatorByVersionID(gomock.Any(), nil, []int64{101}, false, false).
+				Return([]*entity.Evaluator{evaluatorDO}, nil)
+			limiter.EXPECT().AllowInvoke(gomock.Any(), tc.exptSpaceID).Return(true)
+			if tc.exptSpaceID != resourceSpaceID {
+				limiter.EXPECT().AllowInvoke(gomock.Any(), resourceSpaceID).Return(true)
+			}
+			plainLimiter.EXPECT().AllowInvokeWithKeyLimit(gomock.Any(), "async_run_evaluator:100", gomock.Any()).Return(true)
+			idGenerator.EXPECT().GenID(gomock.Any()).Return(int64(456), nil)
+			gomock.InOrder(
+				recordRepo.EXPECT().CreateEvaluatorRecord(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ context.Context, record *entity.EvaluatorRecord) error {
+						assert.Equal(t, resourceSpaceID, record.SpaceID)
+						assert.Equal(t, req.ExperimentID, record.ExperimentID)
+						assert.Equal(t, "keep", record.Ext["note"])
+						if tc.exptSpaceID != resourceSpaceID {
+							assert.Equal(t, "222", record.Ext[consts.EvaluatorRecordExtKeyCallerSpaceID])
+						}
+						return nil
+					}),
+				asyncRepo.EXPECT().SetEvalAsyncCtx(gomock.Any(), "evaluator:456", gomock.Any()).Return(nil),
+				source.EXPECT().AsyncRun(gomock.Any(), evaluatorDO, req.InputData, req.EvaluatorRunConf, resourceSpaceID, int64(456)).
+					DoAndReturn(func(providerCtx context.Context, _ *entity.Evaluator, input *entity.EvaluatorInputData, _ *entity.EvaluatorRunConfig, _, _ int64) (map[string]string, string, error) {
+						assert.Equal(t, tc.exptSpaceID, contexts.CtxExptSpaceID(providerCtx))
+						assert.True(t, contexts.CtxWriteDB(providerCtx))
+						assert.Same(t, req.InputData, input)
+						assert.Equal(t, "333", input.Ext["caller_space_id"])
+						return map[string]string{"async": "1"}, "trace-1", nil
+					}),
+				recordRepo.EXPECT().UpdateEvaluatorRecordAsyncDispatch(gomock.Any(), int64(456), resourceSpaceID, "trace-1", gomock.Any()).Return(nil),
+			)
+
+			svc := &EvaluatorServiceImpl{
+				evaluatorRepo: evaluatorRepo, limiter: limiter, plainRateLimiter: plainLimiter,
+				idgen: idGenerator, evaluatorRecordRepo: recordRepo, evalAsyncRepo: asyncRepo,
+				evaluatorSourceServices: map[entity.EvaluatorType]EvaluatorSourceService{
+					entity.EvaluatorTypeAgent: source,
+				},
+			}
+			record, err := svc.AsyncRunEvaluator(parentCtx, req)
+			require.NoError(t, err)
+			require.NotNil(t, record)
+			assert.Equal(t, resourceSpaceID, record.SpaceID)
+			assert.Equal(t, int64(999), contexts.CtxExptSpaceID(parentCtx))
+			assert.Equal(t, map[string]string{"note": "keep"}, req.Ext)
+		})
+	}
+}
+
 func TestEvaluatorServiceImpl_AsyncDebugEvaluator(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -3414,11 +3508,14 @@ func TestEvaluatorServiceImpl_AsyncDebugEvaluator(t *testing.T) {
 	mockIDGen := idgenmocks.NewMockIIDGenerator(ctrl)
 	mockEvaluatorRecordRepo := repomocks.NewMockIEvaluatorRecordRepo(ctrl)
 	mockEvaluatorSourceService := mocks.NewMockEvaluatorSourceService(ctrl)
+	mockEvalAsyncRepo := repomocks.NewMockIEvalAsyncRepo(ctrl)
+	mockEvaluatorSourceService.EXPECT().Validate(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 	s := &EvaluatorServiceImpl{
 		limiter:             mockLimiter,
 		idgen:               mockIDGen,
 		evaluatorRecordRepo: mockEvaluatorRecordRepo,
+		evalAsyncRepo:       mockEvalAsyncRepo,
 		evaluatorSourceServices: map[entity.EvaluatorType]EvaluatorSourceService{
 			entity.EvaluatorTypeAgent: mockEvaluatorSourceService,
 		},
@@ -3452,14 +3549,27 @@ func TestEvaluatorServiceImpl_AsyncDebugEvaluator(t *testing.T) {
 				mockLimiter.EXPECT().AllowInvoke(gomock.Any(), int64(2)).Return(true)
 				mockIDGen.EXPECT().GenID(gomock.Any()).Return(int64(888), nil)
 				mockEvaluatorSourceService.EXPECT().AsyncDebug(gomock.Any(), agentEvaluatorDO, gomock.Any(), gomock.Any(), int64(2), int64(888)).
-					Return(map[string]string{"d": "1"}, "trace-d", nil)
+					DoAndReturn(func(providerCtx context.Context, _ *entity.Evaluator, _ *entity.EvaluatorInputData, _ *entity.EvaluatorRunConfig, _, _ int64) (map[string]string, string, error) {
+						assert.Equal(t, int64(2), contexts.CtxExptSpaceID(providerCtx))
+						return map[string]string{"d": "1"}, "trace-d", nil
+					})
+				mockEvalAsyncRepo.EXPECT().SetEvalAsyncCtx(gomock.Any(), "evaluator:888", gomock.Any()).DoAndReturn(func(_ context.Context, _ string, actx *entity.EvalAsyncCtx) error {
+					assert.Equal(t, int64(101), actx.EvaluatorVersionID)
+					assert.Nil(t, actx.Event)
+					return nil
+				})
+				mockEvaluatorRecordRepo.EXPECT().UpdateEvaluatorRecordAsyncDispatch(gomock.Any(), int64(888), int64(2), "trace-d", gomock.Any()).DoAndReturn(func(_ context.Context, _, _ int64, _ string, output *entity.EvaluatorOutputData) error {
+					assert.Equal(t, map[string]string{"d": "1"}, output.Ext)
+					return nil
+				})
 				mockEvaluatorRecordRepo.EXPECT().CreateEvaluatorRecord(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, record *entity.EvaluatorRecord) error {
 						assert.Equal(t, int64(888), record.ID)
 						assert.Equal(t, int64(2), record.SpaceID)
 						assert.Equal(t, entity.EvaluatorRunStatusAsyncInvoking, record.Status)
 						if assert.NotNil(t, record.EvaluatorOutputData) {
-							assert.Equal(t, map[string]string{"d": "1"}, record.EvaluatorOutputData.Ext)
+							assert.Empty(t, record.EvaluatorOutputData.Ext)
+							assert.Equal(t, int64(101), record.EvaluatorVersionID)
 						}
 						return nil
 					},
@@ -4962,12 +5072,15 @@ func TestEvaluatorServiceImpl_ArmEvaluatorResume(t *testing.T) {
 			if tt.withEvent {
 				recordRepo.EXPECT().GetEvaluatorRecord(gomock.Any(), int64(100), false).DoAndReturn(func(ctx context.Context, _ int64, _ bool, _ ...entity.GetEvaluatorRecordOptionFn) (*entity.EvaluatorRecord, error) {
 					assert.True(t, contexts.CtxWriteDB(ctx))
-					return &entity.EvaluatorRecord{ID: 100, Status: tt.recordStatus}, nil
+					return &entity.EvaluatorRecord{ID: 100, TurnID: 909, Status: tt.recordStatus}, nil
 				})
 			}
 			if tt.wantPublished {
-				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Any(), gomock.Any()).DoAndReturn(
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, ev *entity.ExptItemEvalEvent, _ *time.Duration, modify func(*entity.ExptItemEvalEvent)) error {
+						assert.NotSame(t, event, ev)
+						require.NotNil(t, ev.ResumeSource)
+						assert.Equal(t, int64(909), ev.ResumeSource.TurnID)
 						modify(ev)
 						assert.True(t, ev.AsyncEvaluatorReportTrigger)
 						return nil
@@ -4988,10 +5101,10 @@ func TestEvaluatorServiceImpl_ArmEvaluatorResume_RetriesPublish(t *testing.T) {
 	publisher := eventmocks.NewMockExptEventPublisher(ctrl)
 	event := &entity.ExptItemEvalEvent{ExptID: 1}
 	asyncRepo.EXPECT().MarkEvalAsyncResumeReady(gomock.Any(), "evaluator:100").Return(&entity.EvalAsyncCtx{Event: event, ResumeReady: true}, nil)
-	recordRepo.EXPECT().GetEvaluatorRecord(gomock.Any(), int64(100), false).Return(&entity.EvaluatorRecord{ID: 100, Status: entity.EvaluatorRunStatusSuccess}, nil)
+	recordRepo.EXPECT().GetEvaluatorRecord(gomock.Any(), int64(100), false).Return(&entity.EvaluatorRecord{ID: 100, TurnID: 909, Status: entity.EvaluatorRunStatusSuccess}, nil)
 	gomock.InOrder(
-		publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Any(), gomock.Any()).Return(errors.New("mq unavailable")),
-		publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Any(), gomock.Any()).Return(nil),
+		publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("mq unavailable")),
+		publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
 	)
 	s := &EvaluatorServiceImpl{evalAsyncRepo: asyncRepo, evaluatorRecordRepo: recordRepo, exptEventPublisher: publisher}
 	require.NoError(t, s.ArmEvaluatorResume(context.Background(), 100))
@@ -5095,4 +5208,68 @@ func TestEvaluatorServiceImpl_publishEvaluatorResumeEvent(t *testing.T) {
 		err := s.publishEvaluatorResumeEvent(ctx, event)
 		require.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+func customRPCAsyncDebugRequest() *entity.AsyncDebugEvaluatorRequest {
+	return &entity.AsyncDebugEvaluatorRequest{
+		SpaceID: 2,
+		EvaluatorDO: &entity.Evaluator{
+			SpaceID: 2, EvaluatorType: entity.EvaluatorTypeCustomRPC,
+			CustomRPCEvaluatorVersion: &entity.CustomRPCEvaluatorVersion{
+				IsAsync: true, AccessProtocol: entity.EvaluatorAccessProtocolRPC,
+				ServiceName: gptr.Of("test.custom.evaluator"),
+			},
+		},
+		InputData: &entity.EvaluatorInputData{InputFields: map[string]*entity.Content{
+			"answer": {ContentType: gptr.Of(entity.ContentTypeText), Text: gptr.Of("complete input")},
+		}, Ext: map[string]string{"runtime_param": "original"}},
+	}
+}
+
+func TestEvaluatorServiceImpl_AsyncDebugEvaluator_CustomRPCValidation(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*entity.AsyncDebugEvaluatorRequest)
+		code   int32
+	}{
+		{"missing content", func(r *entity.AsyncDebugEvaluatorRequest) { r.EvaluatorDO.CustomRPCEvaluatorVersion = nil }, errno.InvalidEvaluatorConfigurationCode},
+		{"synchronous config", func(r *entity.AsyncDebugEvaluatorRequest) { r.EvaluatorDO.CustomRPCEvaluatorVersion.IsAsync = false }, errno.InvalidEvaluatorConfigurationCode},
+		{"builtin", func(r *entity.AsyncDebugEvaluatorRequest) { r.EvaluatorDO.Builtin = true }, errno.InvalidEvaluatorTypeCode},
+		{"cross space", func(r *entity.AsyncDebugEvaluatorRequest) { r.EvaluatorDO.SpaceID = 3 }, errno.EvaluatorVersionNotFoundCode},
+		{"legacy rpc", func(r *entity.AsyncDebugEvaluatorRequest) {
+			r.EvaluatorDO.CustomRPCEvaluatorVersion.AccessProtocol = entity.EvaluatorAccessProtocolRPCOld
+		}, errno.InvalidAccessProtocolCode},
+		{"legacy http", func(r *entity.AsyncDebugEvaluatorRequest) {
+			r.EvaluatorDO.CustomRPCEvaluatorVersion.AccessProtocol = entity.EvaluatorAccessProtocolFaasHTTPOld
+		}, errno.InvalidAccessProtocolCode},
+		{"missing service", func(r *entity.AsyncDebugEvaluatorRequest) { r.EvaluatorDO.CustomRPCEvaluatorVersion.ServiceName = nil }, errno.InvalidServiceNameCode},
+		{"missing async http path", func(r *entity.AsyncDebugEvaluatorRequest) {
+			r.EvaluatorDO.CustomRPCEvaluatorVersion.AccessProtocol = entity.EvaluatorAccessProtocolFaasHTTP
+		}, errno.InvalidEvaluatorConfigurationCode},
+		{"missing input", func(r *entity.AsyncDebugEvaluatorRequest) { r.InputData = nil }, errno.InvalidInputDataCode},
+		{"invalid input schema", func(r *entity.AsyncDebugEvaluatorRequest) {
+			r.EvaluatorDO.CustomRPCEvaluatorVersion.InputSchemas = []*entity.ArgsSchema{{
+				Key: gptr.Of("answer"), SupportContentTypes: []entity.ContentType{entity.ContentTypeText}, JsonSchema: gptr.Of(`{"type":"integer"}`),
+			}}
+		}, errno.ContentSchemaInvalidCode},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := customRPCAsyncDebugRequest()
+			tc.change(req)
+			svc := &EvaluatorServiceImpl{}
+			if tc.name == "builtin" {
+				ctrl := gomock.NewController(t)
+				source := mocks.NewMockEvaluatorSourceService(ctrl)
+				source.EXPECT().Validate(gomock.Any(), req.EvaluatorDO).Return(errorx.NewByCode(errno.InvalidEvaluatorTypeCode))
+				svc.evaluatorSourceServices = map[entity.EvaluatorType]EvaluatorSourceService{entity.EvaluatorTypeCustomRPC: source}
+			}
+			resp, err := svc.AsyncDebugEvaluator(context.Background(), req)
+			require.Error(t, err)
+			require.Nil(t, resp)
+			statusErr, ok := errorx.FromStatusError(err)
+			require.True(t, ok)
+			assert.Equal(t, tc.code, statusErr.Code())
+		})
+	}
 }

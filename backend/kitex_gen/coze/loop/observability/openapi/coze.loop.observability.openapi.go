@@ -5040,6 +5040,7 @@ func (p *SearchTraceOApiData) Field4DeepEqual(src *bool) bool {
 
 type SearchTraceTreeOApiRequest struct {
 	WorkspaceID *int64  `thrift:"workspace_id,1,optional" frugal:"1,optional,i64" json:"workspace_id" form:"workspace_id" `
+	Logid       *string `thrift:"logid,2,optional" frugal:"2,optional,string" form:"logid" json:"logid,omitempty"`
 	TraceID     *string `thrift:"trace_id,3,optional" frugal:"3,optional,string" json:"trace_id" form:"trace_id" `
 	// ms
 	StartTime *int64 `thrift:"start_time,4,optional" frugal:"4,optional,i64" json:"start_time" form:"start_time" `
@@ -5048,8 +5049,11 @@ type SearchTraceTreeOApiRequest struct {
 	Limit        int32                `thrift:"limit,6,required" frugal:"6,required,i32" form:"limit,required" json:"limit,required"`
 	PlatformType *common.PlatformType `thrift:"platform_type,8,optional" frugal:"8,optional,string" form:"platform_type" json:"platform_type,omitempty"`
 	Filters      *filter.FilterFields `thrift:"filters,10,optional" frugal:"10,optional,filter.FilterFields" form:"filters" json:"filters,omitempty"`
-	Extra        *extra.Extra         `thrift:"extra,254,optional" frugal:"254,optional,extra.Extra" form:"extra" json:"extra,omitempty" query:"extra"`
-	Base         *base.Base           `thrift:"Base,255,optional" frugal:"255,optional,base.Base" form:"Base" json:"Base,omitempty" query:"Base"`
+	// 0 defaults to 10; 1-10000 overrides limit
+	PageSize  *int32       `thrift:"page_size,11,optional" frugal:"11,optional,i32" form:"page_size" json:"page_size,omitempty"`
+	PageToken *string      `thrift:"page_token,12,optional" frugal:"12,optional,string" form:"page_token" json:"page_token,omitempty"`
+	Extra     *extra.Extra `thrift:"extra,254,optional" frugal:"254,optional,extra.Extra" form:"extra" json:"extra,omitempty" query:"extra"`
+	Base      *base.Base   `thrift:"Base,255,optional" frugal:"255,optional,base.Base" form:"Base" json:"Base,omitempty" query:"Base"`
 }
 
 func NewSearchTraceTreeOApiRequest() *SearchTraceTreeOApiRequest {
@@ -5069,6 +5073,18 @@ func (p *SearchTraceTreeOApiRequest) GetWorkspaceID() (v int64) {
 		return SearchTraceTreeOApiRequest_WorkspaceID_DEFAULT
 	}
 	return *p.WorkspaceID
+}
+
+var SearchTraceTreeOApiRequest_Logid_DEFAULT string
+
+func (p *SearchTraceTreeOApiRequest) GetLogid() (v string) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetLogid() {
+		return SearchTraceTreeOApiRequest_Logid_DEFAULT
+	}
+	return *p.Logid
 }
 
 var SearchTraceTreeOApiRequest_TraceID_DEFAULT string
@@ -5138,6 +5154,30 @@ func (p *SearchTraceTreeOApiRequest) GetFilters() (v *filter.FilterFields) {
 	return p.Filters
 }
 
+var SearchTraceTreeOApiRequest_PageSize_DEFAULT int32
+
+func (p *SearchTraceTreeOApiRequest) GetPageSize() (v int32) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetPageSize() {
+		return SearchTraceTreeOApiRequest_PageSize_DEFAULT
+	}
+	return *p.PageSize
+}
+
+var SearchTraceTreeOApiRequest_PageToken_DEFAULT string
+
+func (p *SearchTraceTreeOApiRequest) GetPageToken() (v string) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetPageToken() {
+		return SearchTraceTreeOApiRequest_PageToken_DEFAULT
+	}
+	return *p.PageToken
+}
+
 var SearchTraceTreeOApiRequest_Extra_DEFAULT *extra.Extra
 
 func (p *SearchTraceTreeOApiRequest) GetExtra() (v *extra.Extra) {
@@ -5164,6 +5204,9 @@ func (p *SearchTraceTreeOApiRequest) GetBase() (v *base.Base) {
 func (p *SearchTraceTreeOApiRequest) SetWorkspaceID(val *int64) {
 	p.WorkspaceID = val
 }
+func (p *SearchTraceTreeOApiRequest) SetLogid(val *string) {
+	p.Logid = val
+}
 func (p *SearchTraceTreeOApiRequest) SetTraceID(val *string) {
 	p.TraceID = val
 }
@@ -5182,6 +5225,12 @@ func (p *SearchTraceTreeOApiRequest) SetPlatformType(val *common.PlatformType) {
 func (p *SearchTraceTreeOApiRequest) SetFilters(val *filter.FilterFields) {
 	p.Filters = val
 }
+func (p *SearchTraceTreeOApiRequest) SetPageSize(val *int32) {
+	p.PageSize = val
+}
+func (p *SearchTraceTreeOApiRequest) SetPageToken(val *string) {
+	p.PageToken = val
+}
 func (p *SearchTraceTreeOApiRequest) SetExtra(val *extra.Extra) {
 	p.Extra = val
 }
@@ -5191,18 +5240,25 @@ func (p *SearchTraceTreeOApiRequest) SetBase(val *base.Base) {
 
 var fieldIDToName_SearchTraceTreeOApiRequest = map[int16]string{
 	1:   "workspace_id",
+	2:   "logid",
 	3:   "trace_id",
 	4:   "start_time",
 	5:   "end_time",
 	6:   "limit",
 	8:   "platform_type",
 	10:  "filters",
+	11:  "page_size",
+	12:  "page_token",
 	254: "extra",
 	255: "Base",
 }
 
 func (p *SearchTraceTreeOApiRequest) IsSetWorkspaceID() bool {
 	return p.WorkspaceID != nil
+}
+
+func (p *SearchTraceTreeOApiRequest) IsSetLogid() bool {
+	return p.Logid != nil
 }
 
 func (p *SearchTraceTreeOApiRequest) IsSetTraceID() bool {
@@ -5223,6 +5279,14 @@ func (p *SearchTraceTreeOApiRequest) IsSetPlatformType() bool {
 
 func (p *SearchTraceTreeOApiRequest) IsSetFilters() bool {
 	return p.Filters != nil
+}
+
+func (p *SearchTraceTreeOApiRequest) IsSetPageSize() bool {
+	return p.PageSize != nil
+}
+
+func (p *SearchTraceTreeOApiRequest) IsSetPageToken() bool {
+	return p.PageToken != nil
 }
 
 func (p *SearchTraceTreeOApiRequest) IsSetExtra() bool {
@@ -5255,6 +5319,14 @@ func (p *SearchTraceTreeOApiRequest) Read(iprot thrift.TProtocol) (err error) {
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField1(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 2:
+			if fieldTypeId == thrift.STRING {
+				if err = p.ReadField2(iprot); err != nil {
 					goto ReadFieldError
 				}
 			} else if err = iprot.Skip(fieldTypeId); err != nil {
@@ -5304,6 +5376,22 @@ func (p *SearchTraceTreeOApiRequest) Read(iprot thrift.TProtocol) (err error) {
 		case 10:
 			if fieldTypeId == thrift.STRUCT {
 				if err = p.ReadField10(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 11:
+			if fieldTypeId == thrift.I32 {
+				if err = p.ReadField11(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 12:
+			if fieldTypeId == thrift.STRING {
+				if err = p.ReadField12(iprot); err != nil {
 					goto ReadFieldError
 				}
 			} else if err = iprot.Skip(fieldTypeId); err != nil {
@@ -5371,6 +5459,17 @@ func (p *SearchTraceTreeOApiRequest) ReadField1(iprot thrift.TProtocol) error {
 	p.WorkspaceID = _field
 	return nil
 }
+func (p *SearchTraceTreeOApiRequest) ReadField2(iprot thrift.TProtocol) error {
+
+	var _field *string
+	if v, err := iprot.ReadString(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.Logid = _field
+	return nil
+}
 func (p *SearchTraceTreeOApiRequest) ReadField3(iprot thrift.TProtocol) error {
 
 	var _field *string
@@ -5434,6 +5533,28 @@ func (p *SearchTraceTreeOApiRequest) ReadField10(iprot thrift.TProtocol) error {
 	p.Filters = _field
 	return nil
 }
+func (p *SearchTraceTreeOApiRequest) ReadField11(iprot thrift.TProtocol) error {
+
+	var _field *int32
+	if v, err := iprot.ReadI32(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.PageSize = _field
+	return nil
+}
+func (p *SearchTraceTreeOApiRequest) ReadField12(iprot thrift.TProtocol) error {
+
+	var _field *string
+	if v, err := iprot.ReadString(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.PageToken = _field
+	return nil
+}
 func (p *SearchTraceTreeOApiRequest) ReadField254(iprot thrift.TProtocol) error {
 	_field := extra.NewExtra()
 	if err := _field.Read(iprot); err != nil {
@@ -5461,6 +5582,10 @@ func (p *SearchTraceTreeOApiRequest) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 1
 			goto WriteFieldError
 		}
+		if err = p.writeField2(oprot); err != nil {
+			fieldId = 2
+			goto WriteFieldError
+		}
 		if err = p.writeField3(oprot); err != nil {
 			fieldId = 3
 			goto WriteFieldError
@@ -5483,6 +5608,14 @@ func (p *SearchTraceTreeOApiRequest) Write(oprot thrift.TProtocol) (err error) {
 		}
 		if err = p.writeField10(oprot); err != nil {
 			fieldId = 10
+			goto WriteFieldError
+		}
+		if err = p.writeField11(oprot); err != nil {
+			fieldId = 11
+			goto WriteFieldError
+		}
+		if err = p.writeField12(oprot); err != nil {
+			fieldId = 12
 			goto WriteFieldError
 		}
 		if err = p.writeField254(oprot); err != nil {
@@ -5528,6 +5661,24 @@ WriteFieldBeginError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 1 begin error: ", p), err)
 WriteFieldEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 1 end error: ", p), err)
+}
+func (p *SearchTraceTreeOApiRequest) writeField2(oprot thrift.TProtocol) (err error) {
+	if p.IsSetLogid() {
+		if err = oprot.WriteFieldBegin("logid", thrift.STRING, 2); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteString(*p.Logid); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 2 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 2 end error: ", p), err)
 }
 func (p *SearchTraceTreeOApiRequest) writeField3(oprot thrift.TProtocol) (err error) {
 	if p.IsSetTraceID() {
@@ -5635,6 +5786,42 @@ WriteFieldBeginError:
 WriteFieldEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 10 end error: ", p), err)
 }
+func (p *SearchTraceTreeOApiRequest) writeField11(oprot thrift.TProtocol) (err error) {
+	if p.IsSetPageSize() {
+		if err = oprot.WriteFieldBegin("page_size", thrift.I32, 11); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteI32(*p.PageSize); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 11 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 11 end error: ", p), err)
+}
+func (p *SearchTraceTreeOApiRequest) writeField12(oprot thrift.TProtocol) (err error) {
+	if p.IsSetPageToken() {
+		if err = oprot.WriteFieldBegin("page_token", thrift.STRING, 12); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteString(*p.PageToken); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 12 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 12 end error: ", p), err)
+}
 func (p *SearchTraceTreeOApiRequest) writeField254(oprot thrift.TProtocol) (err error) {
 	if p.IsSetExtra() {
 		if err = oprot.WriteFieldBegin("extra", thrift.STRUCT, 254); err != nil {
@@ -5689,6 +5876,9 @@ func (p *SearchTraceTreeOApiRequest) DeepEqual(ano *SearchTraceTreeOApiRequest) 
 	if !p.Field1DeepEqual(ano.WorkspaceID) {
 		return false
 	}
+	if !p.Field2DeepEqual(ano.Logid) {
+		return false
+	}
 	if !p.Field3DeepEqual(ano.TraceID) {
 		return false
 	}
@@ -5705,6 +5895,12 @@ func (p *SearchTraceTreeOApiRequest) DeepEqual(ano *SearchTraceTreeOApiRequest) 
 		return false
 	}
 	if !p.Field10DeepEqual(ano.Filters) {
+		return false
+	}
+	if !p.Field11DeepEqual(ano.PageSize) {
+		return false
+	}
+	if !p.Field12DeepEqual(ano.PageToken) {
 		return false
 	}
 	if !p.Field254DeepEqual(ano.Extra) {
@@ -5724,6 +5920,18 @@ func (p *SearchTraceTreeOApiRequest) Field1DeepEqual(src *int64) bool {
 		return false
 	}
 	if *p.WorkspaceID != *src {
+		return false
+	}
+	return true
+}
+func (p *SearchTraceTreeOApiRequest) Field2DeepEqual(src *string) bool {
+
+	if p.Logid == src {
+		return true
+	} else if p.Logid == nil || src == nil {
+		return false
+	}
+	if strings.Compare(*p.Logid, *src) != 0 {
 		return false
 	}
 	return true
@@ -5786,6 +5994,30 @@ func (p *SearchTraceTreeOApiRequest) Field8DeepEqual(src *common.PlatformType) b
 func (p *SearchTraceTreeOApiRequest) Field10DeepEqual(src *filter.FilterFields) bool {
 
 	if !p.Filters.DeepEqual(src) {
+		return false
+	}
+	return true
+}
+func (p *SearchTraceTreeOApiRequest) Field11DeepEqual(src *int32) bool {
+
+	if p.PageSize == src {
+		return true
+	} else if p.PageSize == nil || src == nil {
+		return false
+	}
+	if *p.PageSize != *src {
+		return false
+	}
+	return true
+}
+func (p *SearchTraceTreeOApiRequest) Field12DeepEqual(src *string) bool {
+
+	if p.PageToken == src {
+		return true
+	} else if p.PageToken == nil || src == nil {
+		return false
+	}
+	if strings.Compare(*p.PageToken, *src) != 0 {
 		return false
 	}
 	return true

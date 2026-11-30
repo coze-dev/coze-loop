@@ -6,17 +6,25 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/bytedance/gg/gptr"
+	"github.com/cloudwego/kitex/pkg/kerrors"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	infraredis "github.com/coze-dev/coze-loop/backend/infra/redis"
 	"github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/data/domain/dataset_job"
 	evaluation "github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation"
+	domainEvalSet "github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation/domain/eval_set"
 	domainexpt "github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation/domain/expt"
 	"github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation/domain_openapi/common"
 	"github.com/coze-dev/coze-loop/backend/kitex_gen/coze/loop/evaluation/domain_openapi/eval_set"
@@ -38,6 +46,8 @@ import (
 	repomocks "github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/repo/mocks"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/service"
 	servicemocks "github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/service/mocks"
+	experimentrepo "github.com/coze-dev/coze-loop/backend/modules/evaluation/infra/repo/experiment"
+	experimentredisdao "github.com/coze-dev/coze-loop/backend/modules/evaluation/infra/repo/experiment/redis/dao"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/errno"
 	"github.com/coze-dev/coze-loop/backend/pkg/errorx"
 )
@@ -2196,6 +2206,103 @@ func TestEvalOpenAPIApplication_UpdateEvaluationSetSchemaOApi(t *testing.T) {
 	}
 }
 
+func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult_ContextErrors(t *testing.T) {
+	t.Parallel()
+
+	connectionErr := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	tests := []struct {
+		name     string
+		actx     *entity.EvalAsyncCtx
+		repoErr  error
+		wantMiss bool
+	}{
+		{name: "redis nil", repoErr: goredis.Nil, wantMiss: true},
+		{name: "joined redis nil", repoErr: errors.Join(goredis.Nil, errors.New("redis: nil")), wantMiss: true},
+		{name: "wrapped redis nil", repoErr: fmt.Errorf("load async context: %w", goredis.Nil), wantMiss: true},
+		{name: "stack wrapped redis nil", repoErr: errorx.Wrapf(goredis.Nil, "redis get fail"), wantMiss: true},
+		{name: "nil context", wantMiss: true},
+		{name: "redis timeout", repoErr: context.DeadlineExceeded},
+		{name: "redis connection refused", repoErr: connectionErr},
+		{name: "wrapped redis connection refused", repoErr: errorx.Wrapf(connectionErr, "redis get fail")},
+		{name: "error takes precedence over context", actx: &entity.EvalAsyncCtx{}, repoErr: context.DeadlineExceeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			asyncRepo := repomocks.NewMockIEvalAsyncRepo(ctrl)
+			req := newSuccessInvokeResultReq(11, 101)
+			asyncRepo.EXPECT().GetEvalAsyncCtx(gomock.Any(), "101").Return(tt.actx, tt.repoErr)
+			app := &EvalOpenAPIApplication{
+				asyncRepo: asyncRepo,
+				targetSvc: servicemocks.NewMockIEvalTargetService(ctrl),
+				publisher: eventmocks.NewMockExptEventPublisher(ctrl),
+			}
+
+			resp, err := app.ReportEvalTargetInvokeResult_(context.Background(), req)
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			statusErr, isStatusErr := errorx.FromStatusError(err)
+			if tt.wantMiss {
+				require.True(t, isStatusErr, "missing context must return a business status error")
+				assert.Equal(t, int32(errno.ResourceNotFoundCode), statusErr.Code())
+				bizErr, isBizErr := kerrors.FromBizStatusError(err)
+				require.True(t, isBizErr)
+				assert.Equal(t, "0", bizErr.BizExtra()["biz_err_affect_stability"])
+				return
+			}
+			assert.True(t, err == tt.repoErr, "Redis failures must be returned unchanged")
+			assert.False(t, isStatusErr, "Redis failures must remain system errors")
+		})
+	}
+}
+
+func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult_RedisErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"missing key", "connection refused", "deadline exceeded"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server := miniredis.RunT(t)
+			client, err := infraredis.NewClient(&goredis.Options{
+				Addr: server.Addr(), MaxRetries: -1, DialTimeout: 100 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			raw, ok := infraredis.Unwrap(client)
+			require.True(t, ok)
+			t.Cleanup(func() { _ = raw.Close() })
+			ctx := context.Background()
+			switch name {
+			case "connection refused":
+				server.Close()
+			case "deadline exceeded":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			app := &EvalOpenAPIApplication{
+				asyncRepo: experimentrepo.NewEvalAsyncRepo(experimentredisdao.NewEvalAsyncDAO(client, nil)),
+			}
+
+			resp, err := app.ReportEvalTargetInvokeResult_(ctx, newSuccessInvokeResultReq(11, 101))
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			statusErr, isStatusErr := errorx.FromStatusError(err)
+			switch name {
+			case "missing key":
+				require.True(t, isStatusErr)
+				assert.Equal(t, int32(errno.ResourceNotFoundCode), statusErr.Code())
+			case "connection refused":
+				assert.ErrorIs(t, err, syscall.ECONNREFUSED)
+				assert.False(t, isStatusErr)
+			case "deadline exceeded":
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.False(t, isStatusErr)
+			}
+		})
+	}
+}
+
 func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult(t *testing.T) {
 	t.Parallel()
 
@@ -2259,14 +2366,16 @@ func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult(t *testing.T) {
 				event := &entity.ExptItemEvalEvent{}
 				actx := &entity.EvalAsyncCtx{AsyncUnixMS: time.Now().Add(-150 * time.Millisecond).UnixMilli(), Event: event, Session: session}
 				asyncRepo.EXPECT().GetEvalAsyncCtx(gomock.Any(), strconv.FormatInt(publisherErrorReq.GetInvokeID(), 10)).Return(actx, nil)
+				targetSvc.EXPECT().GetRecordByID(gomock.Any(), publisherErrorReq.GetWorkspaceID(), publisherErrorReq.GetInvokeID()).Return(&entity.EvalTargetRecord{ID: publisherErrorReq.GetInvokeID(), TurnID: 909}, nil)
 				targetSvc.EXPECT().ReportInvokeRecords(gomock.Any(), gomock.AssignableToTypeOf(&entity.ReportTargetRecordParam{})).DoAndReturn(func(_ context.Context, param *entity.ReportTargetRecordParam) error {
 					assert.Equal(t, session, param.Session)
 					return nil
 				})
 				conf := &entity.TargetTrajectoryConf{}
 				configer.EXPECT().GetTargetTrajectoryConf(gomock.Any()).Return(conf)
-				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, evt *entity.ExptItemEvalEvent, duration *time.Duration, _ func(*entity.ExptItemEvalEvent)) error {
-					assert.Equal(t, event, evt)
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, evt *entity.ExptItemEvalEvent, duration *time.Duration, _ func(*entity.ExptItemEvalEvent)) error {
+					assert.NotSame(t, event, evt)
+					assertCallbackResumeSource(t, evt, "target", publisherErrorReq.GetInvokeID(), 909)
 					if assert.NotNil(t, duration) {
 						assert.Equal(t, 50*time.Second, *duration)
 					}
@@ -2290,6 +2399,34 @@ func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "success with event",
+			req:  successReq,
+			setup: func(t *testing.T, asyncRepo *repomocks.MockIEvalAsyncRepo, targetSvc *servicemocks.MockIEvalTargetService, publisher *eventmocks.MockExptEventPublisher, configer *configermocks.MockIConfiger) {
+				event := &entity.ExptItemEvalEvent{SpaceID: 44, ExptID: 1, ExptRunID: 2, EvalSetItemID: 3}
+				actx := &entity.EvalAsyncCtx{AsyncUnixMS: time.Now().Add(-100 * time.Millisecond).UnixMilli(), Event: event}
+				asyncRepo.EXPECT().GetEvalAsyncCtx(gomock.Any(), "404").Return(actx, nil)
+				read := targetSvc.EXPECT().GetRecordByID(gomock.Any(), int64(44), int64(404)).Return(&entity.EvalTargetRecord{ID: 404, TurnID: 0}, nil)
+				report := targetSvc.EXPECT().ReportInvokeRecords(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, param *entity.ReportTargetRecordParam) error {
+					assert.Equal(t, int64(44), param.SpaceID)
+					assert.Equal(t, int64(404), param.RecordID)
+					assert.Equal(t, entity.EvalTargetRunStatusSuccess, param.Status)
+					return nil
+				}).After(read)
+				configer.EXPECT().GetTargetTrajectoryConf(gomock.Any()).Return(&entity.TargetTrajectoryConf{})
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).After(report).DoAndReturn(func(_ context.Context, evt *entity.ExptItemEvalEvent, duration *time.Duration, option func(*entity.ExptItemEvalEvent)) error {
+					assert.NotSame(t, event, evt)
+					assert.Equal(t, event.ExptRunID, evt.ExptRunID)
+					assertCallbackResumeSource(t, evt, "target", 404, 0)
+					require.NotNil(t, duration)
+					assert.Equal(t, 50*time.Second, *duration)
+					option(evt)
+					assert.True(t, evt.AsyncReportTrigger)
+					assert.False(t, event.AsyncReportTrigger)
+					return nil
+				})
+			},
+		},
+		{
 			name: "success with event on failure status",
 			req:  failedReq,
 			setup: func(t *testing.T, asyncRepo *repomocks.MockIEvalAsyncRepo, targetSvc *servicemocks.MockIEvalTargetService, publisher *eventmocks.MockExptEventPublisher, configer *configermocks.MockIConfiger) {
@@ -2297,6 +2434,7 @@ func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult(t *testing.T) {
 				event := &entity.ExptItemEvalEvent{}
 				actx := &entity.EvalAsyncCtx{AsyncUnixMS: time.Now().Add(-120 * time.Millisecond).UnixMilli(), Event: event, Session: session}
 				asyncRepo.EXPECT().GetEvalAsyncCtx(gomock.Any(), strconv.FormatInt(failedReq.GetInvokeID(), 10)).Return(actx, nil)
+				targetSvc.EXPECT().GetRecordByID(gomock.Any(), failedReq.GetWorkspaceID(), failedReq.GetInvokeID()).Return(&entity.EvalTargetRecord{ID: failedReq.GetInvokeID(), TurnID: 909}, nil)
 				targetSvc.EXPECT().ReportInvokeRecords(gomock.Any(), gomock.AssignableToTypeOf(&entity.ReportTargetRecordParam{})).DoAndReturn(func(_ context.Context, param *entity.ReportTargetRecordParam) error {
 					assert.Equal(t, entity.EvalTargetRunStatusFail, param.Status)
 					if assert.NotNil(t, param.OutputData) {
@@ -2310,8 +2448,9 @@ func TestEvalOpenAPIApplication_ReportEvalTargetInvokeResult(t *testing.T) {
 				})
 				conf := &entity.TargetTrajectoryConf{}
 				configer.EXPECT().GetTargetTrajectoryConf(gomock.Any()).Return(conf)
-				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, evt *entity.ExptItemEvalEvent, duration *time.Duration, _ func(*entity.ExptItemEvalEvent)) error {
-					assert.Equal(t, event, evt)
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, evt *entity.ExptItemEvalEvent, duration *time.Duration, _ func(*entity.ExptItemEvalEvent)) error {
+					assert.NotSame(t, event, evt)
+					assertCallbackResumeSource(t, evt, "target", failedReq.GetInvokeID(), 909)
 					if assert.NotNil(t, duration) {
 						assert.Equal(t, 50*time.Second, *duration)
 					}
@@ -2726,6 +2865,7 @@ func TestEvalOpenAPIApplication_SubmitExperimentOApi(t *testing.T) {
 			buildReq: func() *openapi.SubmitExperimentOApiRequest {
 				req := buildBaseReq()
 				req.RefGroupExperimentID = gptr.Of(int64(6001))
+				req.RunnerEnvs = map[string]string{"OPENAI_API_KEY": "sk-test"}
 				return req
 			},
 			setup: func(req *openapi.SubmitExperimentOApiRequest, auth *rpcmocks.MockIAuthProvider, manager *servicemocks.MockIExptManager, versionSvc *servicemocks.MockEvaluationSetVersionService, evaluatorSvc *servicemocks.MockEvaluatorService, fakeApp *fakeExperimentApp) {
@@ -2741,7 +2881,10 @@ func TestEvalOpenAPIApplication_SubmitExperimentOApi(t *testing.T) {
 					},
 				}
 				evaluatorSvc.EXPECT().ListEvaluatorVersion(gomock.Any(), gomock.AssignableToTypeOf(&entity.ListEvaluatorVersionRequest{})).Return([]*entity.Evaluator{evaluator}, int64(1), nil)
-				fakeApp.submitResp = &exptpb.SubmitExperimentResponse{Experiment: &domainexpt.Experiment{ID: gptr.Of(int64(8892))}}
+				fakeApp.submitResp = &exptpb.SubmitExperimentResponse{Experiment: &domainexpt.Experiment{
+					ID:         gptr.Of(int64(8892)),
+					RunnerEnvs: map[string]string{"OPENAI_API_KEY": "***"},
+				}}
 			},
 		},
 		{
@@ -2833,6 +2976,7 @@ func TestEvalOpenAPIApplication_SubmitExperimentOApi(t *testing.T) {
 				if assert.NotNil(t, resp) && assert.NotNil(t, resp.Data) {
 					assert.NotNil(t, resp.Data.Experiment)
 					assert.Equal(t, fakeApp.submitResp.Experiment.GetID(), resp.Data.Experiment.GetID())
+					assert.Equal(t, fakeApp.submitResp.Experiment.GetRunnerEnvs(), resp.Data.Experiment.GetRunnerEnvs())
 				}
 				if assert.NotNil(t, fakeApp.lastReq) {
 					assert.Equal(t, workspaceID, fakeApp.lastReq.GetWorkspaceID())
@@ -2840,6 +2984,7 @@ func TestEvalOpenAPIApplication_SubmitExperimentOApi(t *testing.T) {
 					assert.Equal(t, evaluatorVersionID, fakeApp.lastReq.EvaluatorVersionIds[0])
 					// ref_group_experiment_id 透传: 显式传入时应原样透传给内部 SubmitExperimentRequest。
 					assert.Equal(t, req.RefGroupExperimentID, fakeApp.lastReq.RefGroupExperimentID)
+					assert.Equal(t, req.GetRunnerEnvs(), fakeApp.lastReq.GetRunnerEnvs())
 				}
 			}
 
@@ -3344,8 +3489,9 @@ type fakeExperimentApp struct {
 	submitErr  error
 	lastReq    *exptpb.SubmitExperimentRequest
 
-	listExperimentsResp *exptpb.ListExperimentsResponse
-	listExperimentsErr  error
+	listExperimentsResp    *exptpb.ListExperimentsResponse
+	listExperimentsErr     error
+	lastListExperimentsReq *exptpb.ListExperimentsRequest
 
 	retryResp    *exptpb.RetryExperimentResponse
 	retryErr     error
@@ -3381,7 +3527,8 @@ func (f *fakeExperimentApp) SubmitExperiment(ctx context.Context, req *exptpb.Su
 	return &exptpb.SubmitExperimentResponse{}, nil
 }
 
-func (f *fakeExperimentApp) ListExperiments(_ context.Context, _ *exptpb.ListExperimentsRequest) (*exptpb.ListExperimentsResponse, error) {
+func (f *fakeExperimentApp) ListExperiments(_ context.Context, req *exptpb.ListExperimentsRequest) (*exptpb.ListExperimentsResponse, error) {
+	f.lastListExperimentsReq = req
 	if f.listExperimentsErr != nil {
 		return nil, f.listExperimentsErr
 	}
@@ -6638,7 +6785,7 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 		},
 
 		{
-			name: "success without score rejected",
+			name: "success without output rejected",
 			req: &openapi.ReportEvaluatorInvokeResultRequest{
 				WorkspaceID: gptr.Of(workspaceID),
 				InvokeID:    gptr.Of(invokeID),
@@ -6647,6 +6794,51 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 			setup: func(*rpcmocks.MockIAuthProvider, *repomocks.MockIEvalAsyncRepo, *servicemocks.MockEvaluatorService, *eventmocks.MockExptEventPublisher, *servicemocks.MockIEvaluatorCallbackDispatcher) {
 			},
 			wantErr: errno.CommonInvalidParamCode,
+		},
+		{
+			name: "success without evaluator result rejected",
+			req: &openapi.ReportEvaluatorInvokeResultRequest{
+				WorkspaceID: gptr.Of(workspaceID),
+				InvokeID:    gptr.Of(invokeID),
+				Status:      gptr.Of(spi.InvokeEvaluatorRunStatus_SUCCESS),
+				Output:      &spi.InvokeEvaluatorOutputData{},
+			},
+			setup: func(*rpcmocks.MockIAuthProvider, *repomocks.MockIEvalAsyncRepo, *servicemocks.MockEvaluatorService, *eventmocks.MockExptEventPublisher, *servicemocks.MockIEvaluatorCallbackDispatcher) {
+			},
+			wantErr: errno.CommonInvalidParamCode,
+		},
+		{
+			name: "success with reasoning-only N/A score resumes experiment",
+			req: &openapi.ReportEvaluatorInvokeResultRequest{
+				WorkspaceID: gptr.Of(workspaceID),
+				InvokeID:    gptr.Of(invokeID),
+				Status:      gptr.Of(spi.InvokeEvaluatorRunStatus_SUCCESS),
+				Output: &spi.InvokeEvaluatorOutputData{
+					EvaluatorResult_: &spi.InvokeEvaluatorResult_{Reasoning: gptr.Of("No text in the image to evaluate")},
+				},
+			},
+			setup: func(auth *rpcmocks.MockIAuthProvider, asyncRepo *repomocks.MockIEvalAsyncRepo, evaluatorSvc *servicemocks.MockEvaluatorService, publisher *eventmocks.MockExptEventPublisher, _ *servicemocks.MockIEvaluatorCallbackDispatcher) {
+				resumeEvent := &entity.ExptItemEvalEvent{ExptID: 3003, ExptRunID: 4004}
+				auth.EXPECT().Authorization(gomock.Any(), gomock.Any()).Return(nil)
+				asyncRepo.EXPECT().GetEvalAsyncCtxStrong(gomock.Any(), "evaluator:2002").Return(&entity.EvalAsyncCtx{
+					Event: resumeEvent, ResumeReady: true, EvaluatorVersionID: 9,
+				}, nil)
+				evaluatorSvc.EXPECT().ReportEvaluatorInvokeResult(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, param *entity.ReportEvaluatorRecordParam) (entity.ReportEvaluatorResultOutcome, error) {
+					assert.Equal(t, entity.EvaluatorRunStatusSuccess, param.Status)
+					if assert.NotNil(t, param.OutputData) && assert.NotNil(t, param.OutputData.EvaluatorResult) {
+						assert.Nil(t, param.OutputData.EvaluatorResult.Score)
+						assert.Equal(t, "No text in the image to evaluate", param.OutputData.EvaluatorResult.Reasoning)
+					}
+					return entity.ReportEvaluatorResultApplied, nil
+				})
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Not(gomock.Nil()), gomock.Any()).DoAndReturn(
+					func(_ context.Context, ev *entity.ExptItemEvalEvent, _ *time.Duration, modifyFunc func(*entity.ExptItemEvalEvent)) error {
+						modifyFunc(ev)
+						assert.True(t, ev.AsyncEvaluatorReportTrigger)
+						return nil
+					},
+				)
+			},
 		},
 		{
 			name: "failed without error message rejected",
@@ -6878,7 +7070,7 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 						EvaluatorVersionID: 9,
 					}, nil),
 				)
-				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Not(gomock.Nil()), gomock.Any()).Return(nil)
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Not(gomock.Nil()), gomock.Any()).Return(nil)
 			},
 		},
 		{
@@ -6918,12 +7110,12 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 					Event: event, ResumeReady: true, EvaluatorVersionID: 9, CallbackURL: "https://cb.example.com/hook",
 				}, nil)
 				evaluatorSvc.EXPECT().ReportEvaluatorInvokeResult(gomock.Any(), gomock.Any()).Return(entity.ReportEvaluatorResultDuplicate, nil)
-				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), event, gomock.Any(), gomock.Any()).Return(nil)
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				dispatcher.EXPECT().Dispatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 			},
 		},
 		{
-			name: "conflicting terminal callback does not republish or redispatch",
+			name: "conflicting terminal callback republishes recovery but does not redispatch external callback",
 			req: &openapi.ReportEvaluatorInvokeResultRequest{
 				WorkspaceID: gptr.Of(workspaceID),
 				InvokeID:    gptr.Of(invokeID),
@@ -6938,18 +7130,18 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 					Event: event, ResumeReady: true, EvaluatorVersionID: 9, CallbackURL: "https://cb.example.com/hook",
 				}, nil)
 				evaluatorSvc.EXPECT().ReportEvaluatorInvokeResult(gomock.Any(), gomock.Any()).Return(entity.ReportEvaluatorResultConflict, nil)
-				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+				publisher.EXPECT().PublishExptRecordEvalEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				dispatcher.EXPECT().Dispatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 			},
 		},
 		{
-			name: "success",
+			name: "success with zero score",
 			req: &openapi.ReportEvaluatorInvokeResultRequest{
 				WorkspaceID: gptr.Of(workspaceID),
 				InvokeID:    gptr.Of(invokeID),
 				Status:      gptr.Of(spi.InvokeEvaluatorRunStatus_SUCCESS),
 				Output: &spi.InvokeEvaluatorOutputData{
-					EvaluatorResult_: &spi.InvokeEvaluatorResult_{Score: gptr.Of(float64(0.9)), Reasoning: gptr.Of("r")},
+					EvaluatorResult_: &spi.InvokeEvaluatorResult_{Score: gptr.Of(float64(0)), Reasoning: gptr.Of("r")},
 					EvaluatorUsage:   &spi.InvokeEvaluatorUsage{InputTokens: gptr.Of(int64(1)), OutputTokens: gptr.Of(int64(2))},
 				},
 			},
@@ -6966,6 +7158,7 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 					assert.Equal(t, invokeID, param.RecordID)
 					assert.Equal(t, entity.EvaluatorRunStatusSuccess, param.Status)
 					assert.NotNil(t, param.OutputData)
+					assert.Equal(t, gptr.Of(float64(0)), param.OutputData.EvaluatorResult.Score)
 					assert.GreaterOrEqual(t, param.OutputData.TimeConsumingMS, int64(0))
 					return entity.ReportEvaluatorResultApplied, nil
 				})
@@ -7093,17 +7286,20 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 			auth := rpcmocks.NewMockIAuthProvider(ctrl)
 			asyncRepo := repomocks.NewMockIEvalAsyncRepo(ctrl)
 			evaluatorSvc := servicemocks.NewMockEvaluatorService(ctrl)
+			recordSvc := servicemocks.NewMockEvaluatorRecordService(ctrl)
+			recordSvc.EXPECT().GetEvaluatorRecord(gomock.Any(), invokeID, false).Return(&entity.EvaluatorRecord{ID: invokeID, TurnID: 909, Status: entity.EvaluatorRunStatusSuccess}, nil).AnyTimes()
 			publisher := eventmocks.NewMockExptEventPublisher(ctrl)
 			callbackDispatcher := servicemocks.NewMockIEvaluatorCallbackDispatcher(ctrl)
 			metric := &fakeOpenAPIMetric{}
 
 			app := &EvalOpenAPIApplication{
-				auth:               auth,
-				asyncRepo:          asyncRepo,
-				evaluatorService:   evaluatorSvc,
-				publisher:          publisher,
-				callbackDispatcher: callbackDispatcher,
-				metric:             metric,
+				auth:                   auth,
+				asyncRepo:              asyncRepo,
+				evaluatorService:       evaluatorSvc,
+				evaluatorRecordService: recordSvc,
+				publisher:              publisher,
+				callbackDispatcher:     callbackDispatcher,
+				metric:                 metric,
 			}
 
 			tc.setup(auth, asyncRepo, evaluatorSvc, publisher, callbackDispatcher)
@@ -7118,9 +7314,9 @@ func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult(t *testing.T) {
 				}
 				assert.Nil(t, resp)
 			} else {
-				assert.NoError(t, err)
-				assert.NotNil(t, resp)
-				assert.NotNil(t, resp.BaseResp)
+				if assert.NoError(t, err) && assert.NotNil(t, resp) {
+					assert.NotNil(t, resp.BaseResp)
+				}
 			}
 		})
 	}
@@ -7658,11 +7854,12 @@ func TestEvalOpenAPIApplication_ListExperimentsOApi(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		req     *openapi.ListExperimentsOApiRequest
-		setup   func(auth *rpcmocks.MockIAuthProvider, fakeApp *fakeExperimentApp)
-		wantErr int32
-		check   func(t *testing.T, resp *openapi.ListExperimentsOApiResponse)
+		name     string
+		req      *openapi.ListExperimentsOApiRequest
+		setup    func(auth *rpcmocks.MockIAuthProvider, fakeApp *fakeExperimentApp)
+		wantErr  int32
+		check    func(t *testing.T, resp *openapi.ListExperimentsOApiResponse)
+		checkReq func(t *testing.T, req *exptpb.ListExperimentsRequest)
 	}{
 		{
 			name:    "nil request",
@@ -7706,19 +7903,65 @@ func TestEvalOpenAPIApplication_ListExperimentsOApi(t *testing.T) {
 				WorkspaceID: gptr.Of(int64(1)),
 				PageNumber:  gptr.Of(int32(1)),
 				PageSize:    gptr.Of(int32(10)),
+				FilterOption: &openapiExperiment.ExperimentFilterOption{
+					FuzzyName: gptr.Of("experiment"),
+				},
+				OrderBys: []*common.OrderBy{{
+					Field: gptr.Of("start_time"),
+					IsAsc: gptr.Of(false),
+				}},
 			},
 			setup: func(_ *rpcmocks.MockIAuthProvider, fakeApp *fakeExperimentApp) {
-				total := int32(1)
+				total := int32(2)
+				evalSetID := int64(100)
+				boundVersionID := int64(200)
 				fakeApp.listExperimentsResp = &exptpb.ListExperimentsResponse{
-					Experiments: []*domainexpt.Experiment{{ID: gptr.Of(int64(42))}},
-					Total:       &total,
+					Experiments: []*domainexpt.Experiment{
+						{
+							ID:               gptr.Of(int64(42)),
+							EvalSetID:        &evalSetID,
+							EvalSetVersionID: &boundVersionID,
+							RunnerEnvs:       map[string]string{"APP_KEY": "ciphertext"},
+							EvalSet: &domainEvalSet.EvaluationSet{
+								ID:            &evalSetID,
+								LatestVersion: gptr.Of("v3"),
+								EvaluationSetVersion: &domainEvalSet.EvaluationSetVersion{
+									ID:      &boundVersionID,
+									Version: gptr.Of("v2"),
+								},
+							},
+						},
+						{ID: gptr.Of(int64(43))},
+					},
+					Total: &total,
 				}
 			},
 			check: func(t *testing.T, resp *openapi.ListExperimentsOApiResponse) {
 				require.NotNil(t, resp)
 				require.NotNil(t, resp.Data)
-				require.Len(t, resp.Data.Experiments, 1)
-				assert.NotNil(t, resp.Data.Total)
+				require.Len(t, resp.Data.Experiments, 2)
+				assert.Equal(t, int64(42), resp.Data.Experiments[0].GetID())
+				assert.Equal(t, int64(43), resp.Data.Experiments[1].GetID())
+				assert.Equal(t, int64(2), resp.Data.GetTotal())
+				assert.Equal(t, int64(100), resp.Data.Experiments[0].GetEvalSetID())
+				assert.Equal(t, int64(200), resp.Data.Experiments[0].GetEvalSetVersionID())
+				require.NotNil(t, resp.Data.Experiments[0].EvalSet)
+				require.NotNil(t, resp.Data.Experiments[0].EvalSet.CurrentVersion)
+				assert.Equal(t, int64(200), resp.Data.Experiments[0].EvalSet.CurrentVersion.GetID())
+				assert.Equal(t, "v2", resp.Data.Experiments[0].EvalSet.CurrentVersion.GetVersion())
+				assert.Equal(t, "v3", resp.Data.Experiments[0].EvalSet.GetLatestVersion())
+				assert.Nil(t, resp.Data.Experiments[0].RunnerEnvs, "列表接口不得返回 runner_envs")
+			},
+			checkReq: func(t *testing.T, req *exptpb.ListExperimentsRequest) {
+				require.NotNil(t, req)
+				assert.Equal(t, int64(1), req.GetWorkspaceID())
+				assert.Equal(t, int32(1), req.GetPageNumber())
+				assert.Equal(t, int32(10), req.GetPageSize())
+				require.NotNil(t, req.FilterOption)
+				assert.Equal(t, "experiment", req.FilterOption.GetFuzzyName())
+				require.Len(t, req.OrderBys, 1)
+				assert.Equal(t, "start_time", req.OrderBys[0].GetField())
+				assert.False(t, req.OrderBys[0].GetIsAsc())
 			},
 		},
 		{
@@ -7785,6 +8028,9 @@ func TestEvalOpenAPIApplication_ListExperimentsOApi(t *testing.T) {
 				if tc.check != nil {
 					tc.check(t, resp)
 				}
+			}
+			if tc.checkReq != nil {
+				tc.checkReq(t, fakeApp.lastListExperimentsReq)
 			}
 
 			if tc.req != nil {
@@ -7912,8 +8158,8 @@ func TestEvalOpenAPIApplication_GetExperimentIDsByGroupOApi(t *testing.T) {
 				fakeApp.groupIDsResp = &exptpb.GetExperimentIDsByGroupResponse{
 					ExptIds: []int64{11, 12},
 					Experiments: []*domainexpt.Experiment{
-						{ID: gptr.Of(int64(11)), Name: gptr.Of("e11"), ExperimentGroupKey: gptr.Of("g1")},
-						{ID: gptr.Of(int64(12)), Name: gptr.Of("e12"), ExperimentGroupKey: gptr.Of("g1")},
+						{ID: gptr.Of(int64(11)), Name: gptr.Of("e11"), ExperimentGroupKey: gptr.Of("g1"), RunnerEnvs: map[string]string{"APP_KEY": "ciphertext"}},
+						{ID: gptr.Of(int64(12)), Name: gptr.Of("e12"), ExperimentGroupKey: gptr.Of("g1"), RunnerEnvs: map[string]string{"SUBJECT_ID": "ciphertext"}},
 					},
 					Total: &total,
 				}
@@ -7930,6 +8176,7 @@ func TestEvalOpenAPIApplication_GetExperimentIDsByGroupOApi(t *testing.T) {
 				for _, ex := range resp.Data.Experiments {
 					require.NotNil(t, ex)
 					assert.Equal(t, "g1", ex.GetExperimentGroupKey())
+					assert.Nil(t, ex.RunnerEnvs, "分组列表接口不得返回 runner_envs")
 					// 轻量视图：内部面 MGetBasicByID 走 PO2DO(po, nil)，不 join 三元组，
 					// 转换后这些详情字段必须为空；同时 BaseInfo 里不带用户昵称（无用户 RPC）。
 					assert.Nil(t, ex.EvalSet, "轻量视图不得含评测集详情")
@@ -9289,6 +9536,197 @@ func TestEvalOpenAPIApplication_UpdateExptRunConfOApi(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("mac_vm_plus_ssh 并发更新按 task 拆成 2/1", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mgr := servicemocks.NewMockIExptManager(ctrl)
+		auth := rpcmocks.NewMockIAuthProvider(ctrl)
+		cfg := configermocks.NewMockIConfiger(ctrl)
+		scheduler := rpcmocks.NewMockISandboxSchedulerAdapter(ctrl)
+
+		sshDetail := &entity.Experiment{
+			ID: exptID, SpaceID: wsID, Status: entity.ExptStatus_Processing, CreatedBy: userID,
+			TargetType: entity.EvalTargetTypeSandboxAgent,
+			Target: &entity.EvalTarget{
+				EvalTargetType: entity.EvalTargetTypeSandboxAgent,
+				EvalTargetVersion: &entity.EvalTargetVersion{
+					EvalTargetType: entity.EvalTargetTypeSandboxAgent,
+					SandboxAgent:   &entity.SandboxAgent{SandboxCountMode: entity.SandboxCountModeMacVMPlusSSH},
+				},
+			},
+		}
+		mgr.EXPECT().GetDetail(gomock.Any(), exptID, wsID, gomock.Any()).Return(sshDetail, nil)
+		auth.EXPECT().AuthorizationWithoutSPI(gomock.Any(), gomock.Any()).Return(nil)
+		cfg.EXPECT().GetExptExecConf(gomock.Any(), wsID).Return(execConf)
+		mgr.EXPECT().UpdateRunConf(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, p *entity.UpdateRunConfParam) error {
+				assert.Equal(t, 1, gptr.Indirect(p.ItemConcurNum))
+				return nil
+			})
+
+		gotConcurrency := map[string]int32{}
+		gotResourceType := map[string]rpc.SandboxResourceType{}
+		scheduler.EXPECT().Init(gomock.Any(), gomock.Any()).Times(2).
+			DoAndReturn(func(_ context.Context, req *rpc.SandboxInitRequest) (*rpc.SandboxInitResponse, error) {
+				gotConcurrency[req.TaskID] = req.Concurrency
+				gotResourceType[req.TaskID] = req.ResourceType
+				assert.Equal(t, rpc.SandboxTenantFornaxEvalGeneralGUI, req.Tenant)
+				assert.Equal(t, wsID, req.WorkspaceID)
+				return &rpc.SandboxInitResponse{}, nil
+			})
+
+		app := &EvalOpenAPIApplication{
+			auth: auth, manager: mgr, configer: cfg,
+			sandboxSchedulerAdapter: scheduler, metric: &fakeOpenAPIMetric{},
+		}
+		_, err := app.UpdateExptRunConfOApi(context.Background(), &openapi.UpdateExptRunConfOApiRequest{
+			WorkspaceID: gptr.Of(wsID), ExperimentID: gptr.Of(exptID), ItemConcurNum: gptr.Of(int32(1)),
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, int32(10), gotConcurrency["456"], "基础 task 每 item 有 ssh+orch 两个 execution")
+		assert.Equal(t, int32(5), gotConcurrency["456-macvm"], "Mac VM task 每 item 只有一个 execution")
+		assert.Equal(t, rpc.SandboxResourceTypeSandbox, gotResourceType["456"])
+		assert.Equal(t, rpc.SandboxResourceTypeMacVM, gotResourceType["456-macvm"])
+	})
+}
+
+func TestEvalOpenAPIApplication_AsyncDebugEvalTargetOApi_MacVMPlusSSHInitsBothTasks(t *testing.T) {
+	const (
+		workspaceID int64 = 123
+		invokeID    int64 = 456
+	)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	auth := rpcmocks.NewMockIAuthProvider(ctrl)
+	scheduler := rpcmocks.NewMockISandboxSchedulerAdapter(ctrl)
+	targetSvc := servicemocks.NewMockIEvalTargetService(ctrl)
+	asyncRepo := repomocks.NewMockIEvalAsyncRepo(ctrl)
+	auth.EXPECT().Authorization(gomock.Any(), gomock.Any()).Return(nil)
+
+	gotConcurrency := map[string]int32{}
+	gotResourceType := map[string]rpc.SandboxResourceType{}
+	scheduler.EXPECT().Init(gomock.Any(), gomock.Any()).Times(2).
+		DoAndReturn(func(_ context.Context, req *rpc.SandboxInitRequest) (*rpc.SandboxInitResponse, error) {
+			gotConcurrency[req.TaskID] = req.Concurrency
+			gotResourceType[req.TaskID] = req.ResourceType
+			assert.Equal(t, rpc.SandboxTenantFornaxEvalGeneralGUI, req.Tenant)
+			assert.Equal(t, workspaceID, req.WorkspaceID)
+			return &rpc.SandboxInitResponse{}, nil
+		})
+	targetSvc.EXPECT().AsyncDebugTarget(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, param *entity.DebugTargetParam) (*entity.EvalTargetRecord, string, error) {
+			require.NotNil(t, param.PatchyTarget)
+			require.NotNil(t, param.PatchyTarget.EvalTargetVersion)
+			require.NotNil(t, param.PatchyTarget.EvalTargetVersion.SandboxAgent)
+			assert.Equal(t, entity.SandboxCountModeMacVMPlusSSH, param.PatchyTarget.EvalTargetVersion.SandboxAgent.SandboxCountMode)
+			return &entity.EvalTargetRecord{ID: invokeID}, "sandbox-agent", nil
+		})
+	asyncRepo.EXPECT().SetEvalAsyncCtx(gomock.Any(), strconv.FormatInt(invokeID, 10), gomock.Any()).Return(nil)
+
+	app := &EvalOpenAPIApplication{
+		auth: auth, sandboxSchedulerAdapter: scheduler, targetSvc: targetSvc,
+		asyncRepo: asyncRepo, metric: &fakeOpenAPIMetric{},
+	}
+	resp, err := app.AsyncDebugEvalTargetOApi(context.Background(), &openapi.AsyncDebugEvalTargetOApiRequest{
+		WorkspaceID:    gptr.Of(workspaceID),
+		EvalTargetType: gptr.Of(openapiEvalTarget.EvalTargetTypeSandboxAgent),
+		Param:          gptr.Of("{}"),
+		SandboxAgent: &openapiEvalTarget.SandboxAgent{
+			SandboxCountMode: gptr.Of(string(entity.SandboxCountModeMacVMPlusSSH)),
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, invokeID, resp.GetData().GetInvokeID())
+	assert.Equal(t, int32(50), gotConcurrency[sandboxDebugTaskID])
+	assert.Equal(t, int32(50), gotConcurrency[sandboxDebugTaskID+sandboxMacVMTaskIDSuffix])
+	assert.Equal(t, rpc.SandboxResourceTypeSandbox, gotResourceType[sandboxDebugTaskID])
+	assert.Equal(t, rpc.SandboxResourceTypeMacVM, gotResourceType[sandboxDebugTaskID+sandboxMacVMTaskIDSuffix])
+}
+
+func TestEvalOpenAPIApplication_AsyncDebugEvalTargetOApi_ReturnsErrorWhenRecordNil(t *testing.T) {
+	tests := []struct {
+		name           string
+		evalTargetType openapiEvalTarget.EvalTargetType
+		callee         string
+		sandboxAgent   *openapiEvalTarget.SandboxAgent
+	}{
+		{
+			name:           "custom rpc",
+			evalTargetType: openapiEvalTarget.EvalTargetTypeCustomRPCServer,
+			callee:         "custom-rpc",
+		},
+		{
+			name:           "sandbox agent",
+			evalTargetType: openapiEvalTarget.EvalTargetTypeSandboxAgent,
+			callee:         "sandbox-agent",
+			sandboxAgent:   &openapiEvalTarget.SandboxAgent{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			auth := rpcmocks.NewMockIAuthProvider(ctrl)
+			targetSvc := servicemocks.NewMockIEvalTargetService(ctrl)
+			auth.EXPECT().Authorization(gomock.Any(), gomock.Any()).Return(nil)
+			targetSvc.EXPECT().AsyncDebugTarget(gomock.Any(), gomock.Any()).Return(nil, tt.callee, nil)
+
+			app := &EvalOpenAPIApplication{
+				auth: auth, targetSvc: targetSvc, metric: &fakeOpenAPIMetric{},
+			}
+			_, err := app.AsyncDebugEvalTargetOApi(context.Background(), &openapi.AsyncDebugEvalTargetOApiRequest{
+				WorkspaceID:    gptr.Of(int64(123)),
+				EvalTargetType: gptr.Of(tt.evalTargetType),
+				Param:          gptr.Of("{}"),
+				SandboxAgent:   tt.sandboxAgent,
+			})
+
+			require.Error(t, err)
+			statusErr, ok := errorx.FromStatusError(err)
+			require.True(t, ok)
+			assert.Equal(t, int32(errno.CommonInternalErrorCode), statusErr.Code())
+		})
+	}
+}
+
+func TestEvalOpenAPIApplication_DestroyDebugSandboxExecutionsSplitsMacVMTask(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	scheduler := rpcmocks.NewMockISandboxSchedulerAdapter(ctrl)
+	targetSvc := servicemocks.NewMockIEvalTargetService(ctrl)
+
+	got := map[string][]string{}
+	targetSvc.EXPECT().GetRecordByID(gomock.Any(), int64(123), int64(456)).DoAndReturn(
+		func(ctx context.Context, _, _ int64) (*entity.EvalTargetRecord, error) {
+			assert.NoError(t, ctx.Err(), "读取真实 execute ID 也必须剥离已取消的请求 context")
+			return &entity.EvalTargetRecord{
+				ID: 456,
+				EvalTargetOutputData: &entity.EvalTargetOutputData{Ext: map[string]string{
+					consts.OutputDataExtKeySandboxExecuteIDs: `["456-ssh","456-orch","456-macvm"]`,
+				}},
+			}, nil
+		})
+	scheduler.EXPECT().Destroy(gomock.Any(), gomock.Any()).Times(2).
+		DoAndReturn(func(ctx context.Context, req *rpc.SandboxDestroyRequest) (*rpc.SandboxDestroyResponse, error) {
+			assert.NoError(t, ctx.Err(), "清理必须剥离已取消的请求 context")
+			got[req.TaskID] = append([]string(nil), req.ExecuteIDs...)
+			assert.Equal(t, int64(123), req.WorkspaceID)
+			assert.Equal(t, rpc.SandboxDestroyTypeExecute, req.DestroyType)
+			return &rpc.SandboxDestroyResponse{}, nil
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	app := &EvalOpenAPIApplication{sandboxSchedulerAdapter: scheduler, targetSvc: targetSvc}
+	app.cleanupDebugSandboxExecutions(ctx, 123, 456)
+
+	assert.ElementsMatch(t, []string{"456-ssh", "456-orch"}, got[sandboxDebugTaskID])
+	assert.Equal(t, []string{"456-macvm"}, got[sandboxDebugTaskID+sandboxMacVMTaskIDSuffix])
 }
 
 // TestEvalOpenAPIApplication_emitSandboxAgentInvokeFinished 覆盖沙箱 agent 回调侧
@@ -9477,4 +9915,33 @@ func TestEvalOpenAPIApplication_ListEvaluationSetVersionsOApi_SharedExecuteHides
 	assert.Equal(t, versionID, resp.Data.Versions[0].GetID())
 	assert.Nil(t, resp.Data.Versions[0].EvaluationSetSchema)
 	assert.NotNil(t, version.EvaluationSetSchema)
+}
+
+func TestEvalOpenAPIApplication_ReportEvaluatorInvokeResult_ExpiredDebugContext(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	auth := rpcmocks.NewMockIAuthProvider(ctrl)
+	redisClient := infraredis.NewTestRedis(t)
+	asyncRepo := experimentredisdao.NewEvalAsyncDAO(redisClient, nil)
+	ctx := context.Background()
+	require.NoError(t, asyncRepo.SetEvalAsyncCtx(ctx, "evaluator:42", &entity.EvalAsyncCtx{RecordID: 42, ResumeReady: true}))
+	fresh, err := asyncRepo.GetEvalAsyncCtxStrong(ctx, "evaluator:42")
+	require.NoError(t, err)
+	require.Equal(t, int64(42), fresh.RecordID)
+	raw, ok := infraredis.Unwrap(redisClient)
+	require.True(t, ok)
+	expired, err := raw.Expire(ctx, "[experiment]item_turn_eval_async_ctx:evaluator:42", 0).Result()
+	require.NoError(t, err)
+	require.True(t, expired)
+	app := &EvalOpenAPIApplication{
+		auth: auth, asyncRepo: asyncRepo,
+		evaluatorService: servicemocks.NewMockEvaluatorService(ctrl),
+		publisher:        eventmocks.NewMockExptEventPublisher(ctrl),
+	}
+	auth.EXPECT().Authorization(gomock.Any(), gomock.Any()).Return(nil)
+	resp, err := app.ReportEvaluatorInvokeResult_(ctx, &openapi.ReportEvaluatorInvokeResultRequest{
+		WorkspaceID: gptr.Of(int64(1001)), InvokeID: gptr.Of(int64(42)), Status: gptr.Of(spi.InvokeEvaluatorRunStatus_SUCCESS),
+		Output: &spi.InvokeEvaluatorOutputData{EvaluatorResult_: &spi.InvokeEvaluatorResult_{Score: gptr.Of(1.0)}},
+	})
+	require.ErrorContains(t, err, "eval async context not found after bounded retry")
+	require.Nil(t, resp)
 }

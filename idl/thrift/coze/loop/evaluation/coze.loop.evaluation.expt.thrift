@@ -9,6 +9,8 @@ include "./domain/expt.thrift"
 include "./domain/evaluator.thrift"
 
 struct CreateExperimentRequest {
+    // 数据集验证配置，保存到 experiment.eval_conf，不依赖应用名称。
+    52: optional expt.VerificationConfig verification_config (api.body = 'verification_config')
     1: required i64 workspace_id (api.body='workspace_id', api.js_conv='true', go.tag='json:"workspace_id"')
     2: optional i64 eval_set_version_id (api.body='eval_set_version_id', api.js_conv='true', go.tag='json:"eval_set_version_id"')
     3: optional i64 target_version_id (api.body='target_version_id', api.js_conv='true', go.tag='json:"target_version_id"')
@@ -77,6 +79,9 @@ struct CreateExperimentRequest {
 
     100: optional map<string, string> ext (api.body = 'ext')
 
+    // 沙箱运行环境变量：key 明文，value 由商业层加密落库；开源仓只做存储搬运
+    101: optional map<string, string> runner_envs (api.body = 'runner_envs')
+
     200: optional common.Session session
 
     255: optional base.Base Base
@@ -89,6 +94,7 @@ struct CreateExperimentResponse {
 }
 
 struct SubmitExperimentRequest {
+    52: optional expt.VerificationConfig verification_config (api.body = 'verification_config')
     1: required i64 workspace_id (api.body='workspace_id',api.js_conv='true', go.tag='json:"workspace_id"')
     2: optional i64 eval_set_version_id (api.body='eval_set_version_id',api.js_conv='true', go.tag='json:"eval_set_version_id"')
     3: optional i64 target_version_id (api.body='target_version_id',api.js_conv='true', go.tag='json:"target_version_id"')
@@ -144,6 +150,9 @@ struct SubmitExperimentRequest {
     81: optional common.SharedResourceOption target_shared_option (api.body = 'target_shared_option')     // 评测对象来源空间
 
     100: optional map<string, string> ext (api.body = 'ext')
+
+    // 沙箱运行环境变量：key 明文，value 由商业层加密落库；开源仓只做存储搬运
+    101: optional map<string, string> runner_envs (api.body = 'runner_envs')
 
     // 实验分组 key 默认为实验 id；填写 ref_group_experiment_id 时复用该引用实验的 group key（归入同一分组）
     // 引用分组实验 id：填写时校验其为当前空间内的实验 id
@@ -252,6 +261,7 @@ struct UpdateExptRunConfRequest {
     3: optional i32 item_concur_num (api.body='item_concur_num')
     // 数据行 Item 最大重试次数：不传表示不修改；0 表示显式设为不重试；范围 [0, 10]
     4: optional i32 item_retry_num (api.body='item_retry_num')
+    // 5/6 retired: run-mode limits are fixed at experiment creation. Do not reuse.
 
     // 以下两个是中心调度特权参数，字段号与 CreateExperimentRequest 对齐（92/93），
     // 便于两处对照。未获授权的调用方传了会被丢弃并打 WARN，不报错。
@@ -316,13 +326,24 @@ struct RetryExperimentRequest {
     3: optional i64 expt_id (api.path = 'expt_id', api.js_conv = 'true', go.tag = 'json:"expt_id"')
     4: optional list<i64> item_ids (api.body = 'item_ids', api.js_conv = 'true', go.tag = 'json:"item_ids"')
 
+    5: optional i64 expected_run_id (api.body = 'expected_run_id', api.js_conv = 'true', go.tag = 'json:"expected_run_id,omitempty"')
+
     100: optional map<string, string> ext (api.body = 'ext')
 
     255: optional base.Base Base
 }
 
+struct RetryRejectedItem {
+    1: optional i64 item_id (api.js_conv = 'true', go.tag = 'json:"item_id,omitempty"')
+    2: optional string reason
+}
+
 struct RetryExperimentResponse {
     1: optional i64 run_id (api.body = 'run_id', api.js_conv = 'true', go.tag = 'json:"run_id"')
+
+    3: optional i32 accepted_count
+    4: optional list<RetryRejectedItem> rejected_items
+    5: optional i64 snapshot_at_ms (api.js_conv = 'true', go.tag = 'json:"snapshot_at_ms,omitempty"')
 
     255: base.BaseResp BaseResp
 }
@@ -589,6 +610,7 @@ struct ListExperimentStatsResponse {
 // =========================
 
 struct CreateExperimentTemplateRequest {
+    25: optional expt.VerificationConfig verification_config (api.body = 'verification_config')
     1: required i64 workspace_id (api.body='workspace_id', api.js_conv='true', go.tag='json:"workspace_id"')
 
     // 模板结构，与 ExptTemplate 保持一致
@@ -652,6 +674,7 @@ struct UpdateExperimentTemplateMetaResponse {
 
 
 struct UpdateExperimentTemplateRequest {
+    25: optional expt.VerificationConfig verification_config (api.body = 'verification_config')
     1: required i64 workspace_id (api.body='workspace_id', api.js_conv='true', go.tag='json:"workspace_id"')
     2: required i64 template_id (api.path='template_id', api.js_conv='true', go.tag='json:"template_id"')
 

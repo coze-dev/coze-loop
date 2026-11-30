@@ -91,6 +91,11 @@ type experimentApplication struct {
 
 const sandboxSchedulerInitTimeout = 5 * time.Second
 
+const (
+	sandboxMacVMTaskIDSuffix   = "-macvm"
+	sandboxWindowsTaskIDSuffix = "-windows"
+)
+
 // sandboxConcurrencyBuffer 是沙箱任务并发配额的余量系数（见 sandboxInitConcurrency）。
 //
 // 从 1.2 放大到 5：1.2 的余量隐含假设「item 跑完即归还名额」，实测该假设不成立 ——
@@ -743,6 +748,7 @@ func (e *experimentApplication) SubmitExperiment(ctx context.Context, req *expt.
 		TriggerType:             gptr.Of(triggerType),
 		EnableExtractTrajectory: req.EnableExtractTrajectory,
 		Ext:                     req.Ext,
+		RunnerEnvs:              req.RunnerEnvs,
 		// ★ 新路径透传: Submit 的 eval_set_configs (75 号) 与 Create 同构，
 		// 分流唯一以 eval_set_source_type 为准 (== MultiSetConfig 走新路径), configs 仅作权威源数据。
 		EvalSetConfigs:       req.EvalSetConfigs,
@@ -751,7 +757,8 @@ func (e *experimentApplication) SubmitExperiment(ctx context.Context, req *expt.
 		NotificationConf:     req.NotificationConf,
 		// ★ wiring fix: 透传 run_mode_config 到 CreateExperimentRequest，否则落不进 eval_conf，
 		// operator 读不到 → 走默认 sua_multi_turn 兜底，用户选的 single_turn 被静默忽略。nil 安全。
-		RunModeConfig: req.RunModeConfig,
+		RunModeConfig:      req.RunModeConfig,
+		VerificationConfig: req.VerificationConfig,
 		// ★ 跨空间共享: Submit 的 shared_option (field 80/81) 透传到 Create，
 		// 否则 SubmitExperiment 路径丢失来源空间，发起鉴权/加载会退化成消费方空间。
 		EvalSetSharedOption: req.EvalSetSharedOption,
@@ -773,14 +780,18 @@ func (e *experimentApplication) SubmitExperiment(ctx context.Context, req *expt.
 	}
 
 	// SandboxAgent 评测对象：在 RunExperiment 前同步初始化沙箱任务。
-	// Concurrency 沿用实验并发度（ItemConcurNum）且做 NormalizeSubmitItemConcurNum 兜底；
-	// 双沙箱模式一次评测占用 2 个沙箱 execute，Init 上限放大 2 倍。
+	// Concurrency 沿用实验并发度（ItemConcurNum）且做 NormalizeSubmitItemConcurNum 兜底，
+	// 再按实际 task 拓扑计算：Dual 与 mac_vm_plus_ssh 的基础 task 每 item 占 2 个 execution；
+	// Mac VM 独立 task 每 item 始终只占 1 个，不能跟随基础 task 一起翻倍。
 	// Init 失败即视为启动实验失败，直接向调用方返回错误，避免后续 SandboxRun 依赖一个未成功初始化的沙箱任务。
 	if e.sandboxSchedulerAdapter != nil &&
 		cresp.GetExperiment().GetEvalTarget().GetEvalTargetType() == domain_eval_target.EvalTargetType_SandboxAgent {
 		exptID := cresp.GetExperiment().GetID()
 		tenant := sandboxTenantForExperimentDTO(cresp.GetExperiment())
-		concurrency := sandboxInitConcurrency(ptr.ConvIntPtr[int32, int](req.ItemConcurNum), isDualSandboxTenant(tenant))
+		concurrency := sandboxTaskConcurrencyForMode(
+			ptr.ConvIntPtr[int32, int](req.ItemConcurNum),
+			sandboxCountModeForExperimentDTO(cresp.GetExperiment()),
+		)
 		if err := e.initSandboxTask(ctx, "submit experiment", exptID, concurrency, req.GetWorkspaceID(), tenant); err != nil {
 			return nil, err
 		}
@@ -1334,6 +1345,14 @@ func (e *experimentApplication) GetExperimentIDsByGroup(ctx context.Context, req
 			return nil, err
 		}
 		exptDTOs = experiment.ToExptDTOs(expts)
+		for _, exptDTO := range exptDTOs {
+			if exptDTO != nil {
+				// This is a collection response. runner_envs may contain plaintext in
+				// open-source deployments or ciphertext in commercial deployments;
+				// neither belongs in a collection payload.
+				exptDTO.RunnerEnvs = nil
+			}
+		}
 	}
 
 	return &expt.GetExperimentIDsByGroupResponse{
@@ -1573,7 +1592,7 @@ func (e *experimentApplication) UpdateExptRunConf(ctx context.Context, req *expt
 	// ⚠️ **原注释此处写着"tenant 由同一个实验推导，不会变"，该结论已失效**：它写于双沙箱租户恒定
 	// 的那一版，此后引入了按 run_mode 分新旧链路，同一个实验在不同代码版本下会推出不同 tenant
 	// （存量 task 上刻的是老租户，新代码推出新租户），于是本处 Init 也会撞上上面那条拒绝。
-	// 要定位是哪次改动引入的分流，用 git log -S isDualSandboxTenant / -S dualSandboxTenantByRunMode。
+	// 要定位是哪次改动引入的分流，用 git log -S dualSandboxTenantByRunMode。
 	//
 	// 与 Retry 不同，Init 失败**不**让整个更新失败：DB 里的 ItemConcurNum 已经改完了，此时返回错误
 	// 会让调用方以为没生效而重试，反而更乱。名额没跟上的后果是新并发暂时吃不满（老名额仍可用，
@@ -1583,12 +1602,10 @@ func (e *experimentApplication) UpdateExptRunConf(ctx context.Context, req *expt
 	// 实际名额停在 Init 时那份，超出部分全部撞上面说的 601300702 fail-fast、item 成批永久失败
 	// —— 即上面"5 调到 30 挂 35 题"那个后果，却连一条错误都不冒（只有这条 warn）。
 	// 排查时若见并发调了不生效，先在日志里搜本条 warn 的 err 内容有没有 "cannot change tenant"。
-	if itemConcurNum != nil && e.sandboxSchedulerAdapter != nil && isSandboxAgentExperiment(got) {
-		tenant := sandboxTenantForExperimentEntity(got)
-		concurrency := sandboxInitConcurrency(itemConcurNum, isDualSandboxTenant(tenant))
-		if initErr := e.initSandboxTask(ctx, "update run conf", req.GetExptID(), concurrency, req.GetWorkspaceID(), tenant); initErr != nil {
-			logs.CtxWarn(ctx, "update run conf: re-init sandbox task fail, sandbox quota still at the old value, expt_id=%d, item_concur_num=%d, concurrency=%d, err=%v",
-				req.GetExptID(), gptr.Indirect(itemConcurNum), concurrency, initErr)
+	if itemConcurNum != nil {
+		if initErr := reinitSandboxTaskForExperiment(ctx, "update run conf", got, itemConcurNum, req.GetWorkspaceID(), e.evalTargetService, e.sandboxSchedulerAdapter); initErr != nil {
+			logs.CtxWarn(ctx, "update run conf: re-init sandbox task fail, sandbox quota still at the old value, expt_id=%d, item_concur_num=%d, err=%v",
+				req.GetExptID(), gptr.Indirect(itemConcurNum), initErr)
 		}
 	}
 
@@ -1755,29 +1772,53 @@ func (e *experimentApplication) RetryExperiment(ctx context.Context, req *expt.R
 		return nil, err
 	}
 
+	// expected_run_id 可省略：运行中的离线 Processing 实验由服务端解析当前 run，
+	// 该行为是固定契约，不依赖任何配置开关/空间白名单。
+	// RetryAll 语义是「整份重跑」，仍在跑的实验必须走原有起新 run 的链路；
+	// 当前 run 内重排只接受 RetryFailure / RetryTargetItems。
+	if runMode != entity.EvaluationModeRetryAll && (req.ExpectedRunID != nil || (got.ExptType == entity.ExptType_Offline && got.Status == entity.ExptStatus_Processing)) {
+		if req.GetExpectedRunID() < 0 {
+			return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("invalid current run retry identity"))
+		}
+		receipt, err := e.manager.RetryInCurrentRun(ctx, &entity.RetryInCurrentRunRequest{SpaceID: req.GetWorkspaceID(), ExptID: req.GetExptID(), ExpectedRunID: req.GetExpectedRunID(), Mode: runMode, ItemIDs: req.GetItemIds(), Ext: req.GetExt(), Session: session})
+		if err != nil {
+			return nil, err
+		}
+		rejected := make([]*expt.RetryRejectedItem, 0, len(receipt.RejectedItems))
+		for _, item := range receipt.RejectedItems {
+			rejected = append(rejected, &expt.RetryRejectedItem{ItemID: gptr.Of(item.ItemID), Reason: gptr.Of(item.Reason)})
+		}
+		runID := receipt.RunID
+		if runID == 0 {
+			runID = req.GetExpectedRunID()
+		}
+		return &expt.RetryExperimentResponse{RunID: gptr.Of(runID), AcceptedCount: gptr.Of(receipt.AcceptedCount), RejectedItems: rejected, SnapshotAtMs: gptr.Of(receipt.SnapshotAtMS), BaseResp: base.NewBaseResp()}, nil
+	}
+
+	// 显式声明了 expected_run_id 却不在当前-run 重排语义内：先拒绝，再考虑沙箱/新 run，
+	// 不能把并发保护静默丢掉后执行另一个操作。
+	if req.ExpectedRunID != nil {
+		if req.GetExpectedRunID() < 0 {
+			return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("invalid current run retry identity"))
+		}
+		if runMode != entity.EvaluationModeFailRetry && runMode != entity.EvaluationModeRetryItems {
+			return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("unsupported manual retry mode"))
+		}
+		if got.LatestRunID != req.GetExpectedRunID() {
+			return nil, errorx.NewByCode(errno.ManualRetryRunConflictCode)
+		}
+	}
+
 	// SandboxAgent 评测对象：重试前重新初始化沙箱任务。
 	// 首次运行结束后每条 execute 已被 destroy，沙箱侧任务不再持有可用 execute，Retry 必须重跑一次 Init 才能继续 SandboxRun。
-	// 与 Submit 保持一致：并发度先归一化，再按双沙箱模式放大 2 倍。
+	// 与 Submit 保持一致：并发度先归一化，再按实际 task 的 execution 数分别计算。
 	// Init 失败即视为重试失败，直接向调用方返回错误，避免后续 SandboxRun 依赖一个未成功初始化的沙箱任务。
 	if e.sandboxSchedulerAdapter != nil && isSandboxAgentExperiment(got) {
-		// e.manager.Get 走的是 basic 查询, 不会填充 got.Target;
-		// sandboxTenantForExperimentEntity 在 Target==nil 时会静默回落到 Default (=FornaxTraeEval),
-		// 若首次 Submit 是 Dual (=FornaxTraeEvalDoubleSandbox), 这里就会以错误 tenant 去 Init 已存在的沙箱任务,
-		// 触发 "cannot change tenant of active task"。故 Init 前显式补齐 target。
-		if got.Target == nil || got.Target.EvalTargetVersion == nil {
-			targetSpaceID := req.GetWorkspaceID()
-			if got.TargetSpaceID > 0 {
-				targetSpaceID = got.TargetSpaceID
-			}
-			target, err := e.evalTargetService.GetEvalTargetVersion(ctx, targetSpaceID, got.TargetVersionID, false)
-			if err != nil {
-				return nil, err
-			}
-			got.Target = target
+		var itemConcurNum *int
+		if got.EvalConf != nil {
+			itemConcurNum = got.EvalConf.ItemConcurNum
 		}
-		tenant := sandboxTenantForExperimentEntity(got)
-		concurrency := sandboxInitConcurrency(got.EvalConf.ItemConcurNum, isDualSandboxTenant(tenant))
-		if err := e.initSandboxTask(ctx, "retry experiment", req.GetExptID(), concurrency, req.GetWorkspaceID(), tenant); err != nil {
+		if err := reinitSandboxTaskForExperiment(ctx, "retry experiment", got, itemConcurNum, req.GetWorkspaceID(), e.evalTargetService, e.sandboxSchedulerAdapter); err != nil {
 			return nil, err
 		}
 	}
@@ -1813,52 +1854,105 @@ func (e *experimentApplication) RetryExperiment(ctx context.Context, req *expt.R
 	}, nil
 }
 
-func (e *experimentApplication) initSandboxTask(ctx context.Context, scene string, exptID int64, concurrency int32, workspaceID int64, tenant rpc.SandboxTenant) error {
-	if e == nil || e.sandboxSchedulerAdapter == nil {
+func (e *experimentApplication) initSandboxTask(ctx context.Context, scene string, exptID int64, concurrency sandboxTaskConcurrency, workspaceID int64, tenant rpc.SandboxTenant) error {
+	if e == nil {
+		return nil
+	}
+	return initSandboxTasks(ctx, e.sandboxSchedulerAdapter, scene, exptID, concurrency, workspaceID, tenant)
+}
+
+func initSandboxTasks(ctx context.Context, adapter rpc.ISandboxSchedulerAdapter, scene string, exptID int64, concurrency sandboxTaskConcurrency, workspaceID int64, tenant rpc.SandboxTenant) error {
+	return initSandboxTasksByTaskID(ctx, adapter, scene, strconv.FormatInt(exptID, 10), concurrency, workspaceID, tenant)
+}
+
+// initSandboxTasksByTaskID 同时服务实验 task 与固定的 sandbox_debug task，确保 Submit/Retry/Update/Debug
+// 对桌面 VM 拓扑使用完全相同的 task 划分。concurrency 已是 task 粒度的 execution 配额。
+func initSandboxTasksByTaskID(ctx context.Context, adapter rpc.ISandboxSchedulerAdapter, scene, taskID string, concurrency sandboxTaskConcurrency, workspaceID int64, tenant rpc.SandboxTenant) error {
+	if adapter == nil {
 		return nil
 	}
 
 	initCtx, cancel := context.WithTimeout(ctx, sandboxSchedulerInitTimeout)
 	defer cancel()
 
-	// mac_vm_plus_sandbox 链路：一次实验 Init 两个 task，共用 GUI 租户、同一并发，靠 ResourceType 区分：
-	//   - sandbox task：TaskID=expt_id，ResourceType=Sandbox（orchestrator 落 Linux 沙箱）
-	//   - mac_vm task ：TaskID=expt_id+"-macvm"，ResourceType=MacVM（被测桌面 agent 落 Mac VM warm pool）
-	// taskID 后缀必须与 operator 侧 macVMTaskID 一致（target_source_sandbox_agent_impl.go）。
-	if tenant == rpc.SandboxTenantFornaxEvalGeneralGUI {
-		tasks := []struct {
-			taskID       string
-			resourceType rpc.SandboxResourceType
-		}{
-			{strconv.FormatInt(exptID, 10), rpc.SandboxResourceTypeSandbox},
-			{strconv.FormatInt(exptID, 10) + "-macvm", rpc.SandboxResourceTypeMacVM},
+	type taskInit struct {
+		taskID       string
+		resourceType rpc.SandboxResourceType
+		concurrency  int32
+	}
+	tasks := []taskInit{{taskID, rpc.SandboxResourceTypeSandbox, concurrency.sandbox}}
+	if concurrency.mode == entity.SandboxCountModeWindowsPlusSandbox {
+		tenant = rpc.SandboxTenantFornaxEvalGeneral
+		tasks = append(tasks, taskInit{
+			taskID + sandboxWindowsTaskIDSuffix, rpc.SandboxResourceTypeWindows, concurrency.sandbox,
+		})
+	} else if tenant == rpc.SandboxTenantFornaxEvalGeneralGUI {
+		tasks = append(tasks, taskInit{
+			taskID + sandboxMacVMTaskIDSuffix, rpc.SandboxResourceTypeMacVM, concurrency.macVM,
+		})
+	}
+	for _, task := range tasks {
+		if _, err := adapter.Init(initCtx, &rpc.SandboxInitRequest{
+			TaskID: task.taskID, Concurrency: task.concurrency, WorkspaceID: workspaceID,
+			Tenant: tenant, ResourceType: task.resourceType,
+		}); err != nil {
+			logs.CtxWarn(initCtx, "init sandbox task fail, scene=%s, task_id=%s, resource_type=%d, err=%v", scene, task.taskID, task.resourceType, err)
+			return errorx.Wrapf(err, "init sandbox task fail, scene=%s, task_id=%s", scene, task.taskID)
 		}
-		for _, t := range tasks {
-			if _, initErr := e.sandboxSchedulerAdapter.Init(initCtx, &rpc.SandboxInitRequest{
-				TaskID:       t.taskID,
-				Concurrency:  concurrency,
-				WorkspaceID:  workspaceID,
-				Tenant:       tenant,
-				ResourceType: t.resourceType,
-			}); initErr != nil {
-				logs.CtxWarn(initCtx, "init mac_vm+sandbox task fail, scene=%s, expt_id=%d, task_id=%s, resource_type=%d, err=%v", scene, exptID, t.taskID, t.resourceType, initErr)
-				return errorx.Wrapf(initErr, "init mac_vm+sandbox task fail, scene=%s, expt_id=%d, task_id=%s", scene, exptID, t.taskID)
-			}
-		}
-		logs.CtxInfo(initCtx, "init mac_vm+sandbox tasks success, scene=%s, expt_id=%d, workspace_id=%d, concurrency=%d", scene, exptID, workspaceID, concurrency)
+	}
+	logs.CtxInfo(initCtx, "init sandbox tasks success, scene=%s, task_id=%s, workspace_id=%d, tenant=%d", scene, taskID, workspaceID, tenant)
+	return nil
+}
+
+// reinitSandboxTaskForExperiment 按实验的实际 topology 重新初始化 sandbox task 配额。
+// Submit 直接持有完整 DTO；Update / Retry 的基础查询可能不带 Target，需在这里统一补齐。
+func reinitSandboxTaskForExperiment(
+	ctx context.Context,
+	scene string,
+	expt *entity.Experiment,
+	itemConcurNum *int,
+	workspaceID int64,
+	targetSvc service.IEvalTargetService,
+	adapter rpc.ISandboxSchedulerAdapter,
+) error {
+	if adapter == nil || !isSandboxAgentExperiment(expt) {
 		return nil
 	}
-
-	if _, initErr := e.sandboxSchedulerAdapter.Init(initCtx, &rpc.SandboxInitRequest{
-		TaskID:      strconv.FormatInt(exptID, 10),
-		Concurrency: concurrency,
-		WorkspaceID: workspaceID,
-		Tenant:      tenant,
-	}); initErr != nil {
-		logs.CtxWarn(initCtx, "init sandbox task fail, scene=%s, expt_id=%d, workspace_id=%d, tenant=%d, err=%v", scene, exptID, workspaceID, tenant, initErr)
-		return errorx.Wrapf(initErr, "init sandbox task fail, scene=%s, expt_id=%d", scene, exptID)
+	if err := ensureSandboxExperimentTarget(ctx, targetSvc, expt, workspaceID); err != nil {
+		return err
 	}
-	logs.CtxInfo(initCtx, "init sandbox task success, scene=%s, expt_id=%d, workspace_id=%d, tenant=%d", scene, exptID, workspaceID, tenant)
+	tenant := sandboxTenantForExperimentEntity(expt)
+	concurrency := sandboxTaskConcurrencyForMode(itemConcurNum, sandboxCountModeForExperimentEntity(expt))
+	return initSandboxTasks(ctx, adapter, scene, expt.ID, concurrency, workspaceID, tenant)
+}
+
+// ensureSandboxExperimentTarget 补齐 manager.Get 基础查询中缺失的 target。
+//
+// 沙箱任务的 tenant 和 execution 拓扑都来自 target，不能在 Target==nil 时按 Single/Default
+// 静默兜底：存量 Dual 会换错 tenant，mac_vm_plus_ssh 则会把同一个基础 task 里的 ssh+orch
+// 两个 execution 错算成一个。共享评测对象必须到来源空间查询 target。
+func ensureSandboxExperimentTarget(ctx context.Context, targetSvc service.IEvalTargetService, expt *entity.Experiment, workspaceID int64) error {
+	if expt == nil {
+		return errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg("experiment is nil"))
+	}
+	if expt.Target != nil && expt.Target.EvalTargetVersion != nil {
+		return nil
+	}
+	if targetSvc == nil {
+		return errorx.NewByCode(errno.CommonInternalErrorCode, errorx.WithExtraMsg("eval target service is nil"))
+	}
+	targetSpaceID := workspaceID
+	if expt.TargetSpaceID > 0 {
+		targetSpaceID = expt.TargetSpaceID
+	}
+	target, err := targetSvc.GetEvalTargetVersion(ctx, targetSpaceID, expt.TargetVersionID, false)
+	if err != nil {
+		return err
+	}
+	if target == nil || target.EvalTargetVersion == nil {
+		return errorx.NewByCode(errno.CommonInternalErrorCode, errorx.WithExtraMsg(fmt.Sprintf("target version %d is empty", expt.TargetVersionID)))
+	}
+	expt.Target = target
 	return nil
 }
 
@@ -1878,34 +1972,47 @@ func isSandboxAgentExperiment(expt *entity.Experiment) bool {
 	return false
 }
 
-// sandboxInitConcurrency 计算 SandboxAgent 评测对象 Init 时下发的 Concurrency：
+// sandboxTaskConcurrency 携带显式拓扑及各 task 的 execution 配额。
+// Windows 两个 task 各占一份；Mac VM 配额不能按 GUI tenant 整体翻倍：
+// mac_vm_plus_ssh 的基础 task 每 item 有 ssh+orch 两个 execution，而 -macvm task 只有一个。
+type sandboxTaskConcurrency struct {
+	mode    entity.SandboxCountMode
+	sandbox int32
+	macVM   int32
+}
+
+// sandboxTaskConcurrencyForMode 按实际 execution 拓扑计算 task 粒度配额：
+//   - single: sandbox=1/item
+//   - dual: sandbox=2/item
+//   - windows_plus_sandbox: sandbox=1/item, windows=1/item
+//   - mac_vm_plus_sandbox: sandbox=1/item, mac_vm=1/item
+//   - mac_vm_plus_ssh: sandbox=2/item (ssh+orch), mac_vm=1/item
+//   - shared: sandbox=1/item —— **两个进程不是两个 execution**。共享拓扑省掉的正是第二个沙箱，
+//     按 2 倍给会让配额虚高一倍（配额是 execution 粒度的硬闸，虚高不会报错，只是白占）。
+func sandboxTaskConcurrencyForMode(itemConcurNum *int, mode entity.SandboxCountMode) sandboxTaskConcurrency {
+	mode = entity.ResolveSandboxCountMode(mode)
+	sandboxUsesTwoExecutions := mode == entity.SandboxCountModeDual || mode == entity.SandboxCountModeMacVMPlusSSH
+	return sandboxTaskConcurrency{
+		mode:    mode,
+		sandbox: sandboxInitConcurrency(itemConcurNum, sandboxUsesTwoExecutions),
+		macVM:   sandboxInitConcurrency(itemConcurNum, false),
+	}
+}
+
+// sandboxInitConcurrency 计算单个 sandbox task Init 时下发的 Concurrency：
 //  1. 先用 NormalizeSubmitItemConcurNum 兜底 nil/<=0 → DefaultSubmitItemConcurNum；
-//  2. 双沙箱模式一次评测占用 2 个沙箱 execute，需要额外放大到 2 倍上限，否则调度侧任务并发度不够；
-//  3. 再乘 1.2 向上取整留一点余量：配额是 execution 粒度的硬闸，卡住的 item 直接判永久失败、
+//  2. 该 task 每 item 有 2 个 execution 时放大到 2 倍上限；
+//  3. 再乘 sandboxConcurrencyBuffer 并向上取整留余量：配额是 execution 粒度的硬闸，卡住的 item 直接判永久失败、
 //     不重试不排队，所以宁可多给一点，也不要因为边界刚好贴死而整条 item 挂掉。
 //
 // 入参 itemConcurNum 允许来自 SubmitRequest.ItemConcurNum(int32) 或 EvalConf.ItemConcurNum(*int)，
 // 调用方自行转成 *int 后传入。
-func sandboxInitConcurrency(itemConcurNum *int, dual bool) int32 {
+func sandboxInitConcurrency(itemConcurNum *int, twoExecutionsPerItem bool) int32 {
 	normalized := gptr.Indirect(entity.NormalizeSubmitItemConcurNum(itemConcurNum))
-	if dual {
+	if twoExecutionsPerItem {
 		normalized *= 2
 	}
 	return int32(math.Ceil(float64(normalized) * sandboxConcurrencyBuffer))
-}
-
-// isDualSandboxTenant 判断 tenant 是否代表双沙箱链路。
-// ⚠️ 存在的理由：双沙箱一次评测占 2 个沙箱 execute，Concurrency 要 ×2（见 sandboxInitConcurrency）。
-// 这个判据必须跟着下面 sandboxTenantForExperiment* 的返回值走 —— 早先是在调用处内联写
-// `tenant == SandboxTenantFornaxTraeEvalDualSandbox`，三处散落；租户值一改就集体恒 false，
-// 双沙箱静默失去并发翻倍、item 撞配额直接判永久失败。收敛成一个函数，改租户只改这里。
-//
-// ⚠️ **新旧链路并存期必须同时认两个租户**：新链路(有合法 run_mode)走 FornaxEvalGeneral、
-// 旧链路走 FornaxTraeEvalDualSandbox，两者都是双沙箱、都要并发翻倍。只认一个会让另一条
-// 链路静默失去 ×2，撞配额的 item 直接判永久失败且不重试（601300702），没有任何一层报错。
-func isDualSandboxTenant(tenant rpc.SandboxTenant) bool {
-	return tenant == rpc.SandboxTenantFornaxEvalGeneral ||
-		tenant == rpc.SandboxTenantFornaxTraeEvalDualSandbox
 }
 
 // dualSandboxTenantByRunMode 在"已确定是双沙箱"的前提下，按新旧链路选租户。
@@ -1929,15 +2036,25 @@ func sandboxTenantForExperimentEntity(expt *entity.Experiment) rpc.SandboxTenant
 	if expt == nil || expt.Target == nil || expt.Target.EvalTargetVersion == nil {
 		return rpc.SandboxTenantDefault
 	}
+	countMode := sandboxCountModeForExperimentEntity(expt)
+	if countMode == entity.SandboxCountModeWindowsPlusSandbox {
+		return rpc.SandboxTenantFornaxEvalGeneral
+	}
 	// mac_vm_plus_sandbox / mac_vm_plus_ssh: 都要 Init 一对 task（sandbox + -macvm），
 	// 共用 GUI 专用租户、靠 ResourceType 区分。mac_vm_plus_ssh 的 orchestrator+SSH sandbox
 	// 共用 sandbox task（同 ResourceType=Sandbox），mac_vm 走 -macvm task，与本分支的两 task
 	// Init 列表一致，故同样路由到 GUI 租户。
-	if expt.Target.EvalTargetVersion.SandboxAgent.IsMacVMPlusSandbox() ||
-		expt.Target.EvalTargetVersion.SandboxAgent.IsMacVMPlusSSH() {
+	if countMode == entity.SandboxCountModeMacVMPlusSandbox || countMode == entity.SandboxCountModeArmMacVMPlusSandbox || countMode == entity.SandboxCountModeMacVMPlusSSH {
 		return rpc.SandboxTenantFornaxEvalGeneralGUI
 	}
-	if !expt.Target.EvalTargetVersion.SandboxAgent.IsDualSandbox() {
+	// shared（远程 FaaS 对象的单沙箱拓扑）：只 Init 一个 sandbox task，走与新双沙箱链路
+	// 相同的通用评测租户 —— 它用的是同一套 runtime 编排（operator 组 case-file、拉 binary），
+	// 区别只在少建一个沙箱。放在 Dual 判断之前：countMode != Dual 会把它扔回 Default，
+	// 那是**旧扁平链路**的租户，实验会静默跑成沙箱内 sandbox-pipeline 而不报错。
+	if countMode == entity.SandboxCountModeShared {
+		return rpc.SandboxTenantFornaxEvalGeneral
+	}
+	if countMode != entity.SandboxCountModeDual {
 		return rpc.SandboxTenantDefault
 	}
 	var cfg *entity.RunModeConfig
@@ -1953,15 +2070,21 @@ func sandboxTenantForExperimentDTO(expt *domain_expt.Experiment) rpc.SandboxTena
 	if expt == nil {
 		return rpc.SandboxTenantDefault
 	}
-	agent := expt.GetEvalTarget().GetEvalTargetVersion().GetEvalTargetContent().GetSandboxAgent()
-	if agent == nil {
-		return rpc.SandboxTenantDefault
+	countMode := sandboxCountModeForExperimentDTO(expt)
+	if countMode == entity.SandboxCountModeWindowsPlusSandbox {
+		return rpc.SandboxTenantFornaxEvalGeneral
 	}
-	countMode := entity.ResolveSandboxCountMode(entity.SandboxCountMode(agent.GetSandboxCountMode()))
 	// mac_vm_plus_sandbox / mac_vm_plus_ssh: 都要 Init 一对 task（sandbox + -macvm），
 	// 共用 GUI 专用租户、靠 ResourceType 区分（见 entity 版同处注释）。
-	if countMode == entity.SandboxCountModeMacVMPlusSandbox || countMode == entity.SandboxCountModeMacVMPlusSSH {
+	if countMode == entity.SandboxCountModeMacVMPlusSandbox || countMode == entity.SandboxCountModeArmMacVMPlusSandbox || countMode == entity.SandboxCountModeMacVMPlusSSH {
 		return rpc.SandboxTenantFornaxEvalGeneralGUI
+	}
+	// shared（远程 FaaS 对象的单沙箱拓扑）：只 Init 一个 sandbox task，走与新双沙箱链路
+	// 相同的通用评测租户 —— 它用的是同一套 runtime 编排（operator 组 case-file、拉 binary），
+	// 区别只在少建一个沙箱。放在 Dual 判断之前：countMode != Dual 会把它扔回 Default，
+	// 那是**旧扁平链路**的租户，实验会静默跑成沙箱内 sandbox-pipeline 而不报错。
+	if countMode == entity.SandboxCountModeShared {
+		return rpc.SandboxTenantFornaxEvalGeneral
 	}
 	if countMode != entity.SandboxCountModeDual {
 		return rpc.SandboxTenantDefault
@@ -1975,6 +2098,28 @@ func sandboxTenantForExperimentDTO(expt *domain_expt.Experiment) rpc.SandboxTena
 		return rpc.SandboxTenantFornaxTraeEvalDualSandbox
 	}
 	return rpc.SandboxTenantFornaxEvalGeneral
+}
+
+func sandboxCountModeForExperimentEntity(expt *entity.Experiment) entity.SandboxCountMode {
+	if expt == nil || expt.Target == nil || expt.Target.EvalTargetVersion == nil {
+		return entity.SandboxCountModeSingle
+	}
+	agent := expt.Target.EvalTargetVersion.SandboxAgent
+	if agent == nil {
+		return entity.SandboxCountModeSingle
+	}
+	return entity.ResolveSandboxCountMode(agent.SandboxCountMode)
+}
+
+func sandboxCountModeForExperimentDTO(expt *domain_expt.Experiment) entity.SandboxCountMode {
+	if expt == nil {
+		return entity.SandboxCountModeSingle
+	}
+	agent := expt.GetEvalTarget().GetEvalTargetVersion().GetEvalTargetContent().GetSandboxAgent()
+	if agent == nil {
+		return entity.SandboxCountModeSingle
+	}
+	return entity.ResolveSandboxCountMode(entity.SandboxCountMode(agent.GetSandboxCountMode()))
 }
 
 // isValidExptRunModeDTO 判断 DTO 侧 run_mode_config 是否携带合法跑法（即属于新链路）。
@@ -2038,6 +2183,10 @@ func (e *experimentApplication) KillExperiment(ctx context.Context, req *expt.Ki
 	}
 
 	kill := func(ctx context.Context, exptID, exptRunID, spaceID int64, session *entity.Session) error {
+		if terminate, ok := e.manager.(service.IExptCurrentRunTerminator); ok && got.ExptType == entity.ExptType_Offline {
+			_, err := terminate.TerminateCurrentRun(ctx, exptID, exptRunID, spaceID, session, nil, entity.WithStatus(entity.ExptStatus_Terminated), entity.NoAggrCalculate())
+			return err
+		}
 		if err := e.manager.CompleteRun(ctx, exptID, exptRunID, spaceID, session, entity.WithStatus(entity.ExptStatus_Terminated)); err != nil {
 			return err
 		}
@@ -2046,10 +2195,16 @@ func (e *experimentApplication) KillExperiment(ctx context.Context, req *expt.Ki
 	}
 
 	goroutine.Go(ctx, func() {
-		if err := backoff.RetryWithElapsedTime(ctx, time.Minute*3, func() error {
-			return kill(ctx, req.GetExptID(), got.LatestRunID, req.GetWorkspaceID(), session)
+		// Cleanup stays blocked until a fresh legacy lifecycle holder ages past the
+		// migration grace, so the retry window must outlast that grace. The request
+		// ctx is canceled once the response is written, so detach from it.
+		window := service.LegacyLifecycleMigrationGrace + 2*time.Minute
+		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), window+time.Minute)
+		defer cancel()
+		if err := backoff.RetryWithElapsedTime(retryCtx, window, func() error {
+			return kill(retryCtx, req.GetExptID(), got.LatestRunID, req.GetWorkspaceID(), session)
 		}); err != nil {
-			logs.CtxInfo(ctx, "kill expt failed, expt_id: %v, err: %v", req.GetExptID(), err)
+			logs.CtxInfo(retryCtx, "kill expt failed, expt_id: %v, err: %v", req.GetExptID(), err)
 		}
 	})
 

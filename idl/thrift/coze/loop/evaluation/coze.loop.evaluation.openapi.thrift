@@ -611,6 +611,7 @@ struct GetEvaluationSetIOJobOApiResponse {
 
 // 3.1 创建评测实验
 struct SubmitExperimentOApiRequest {
+    52: optional experiment.VerificationConfig verification_config (api.body = 'verification_config')
     // 基础信息
     1: optional i64 workspace_id (api.body = 'workspace_id', api.js_conv = "true", go.tag = 'json:"workspace_id"')
     2: optional string name (api.body = 'name')
@@ -668,6 +669,7 @@ struct SubmitExperimentOApiRequest {
     62: optional string trigger_type (api.body = 'trigger_type')
 
     100: optional map<string, string> ext (api.body = 'ext')
+    101: optional map<string, string> runner_envs (api.body = "runner_envs")
 
     // 实验分组 key 默认以实验 ID 兜底；填写 ref_group_experiment_id 时复用该引用实验的 group key（归入同一分组）。
     // 引用分组实验 id: 填写时校验其为当前空间内的实验 id。
@@ -879,6 +881,8 @@ struct RetryExperimentOApiRequest {
     3: optional experiment.ExptRetryMode retry_mode (api.body = 'retry_mode')
     4: optional list<i64> item_ids (api.body = 'item_ids', api.js_conv = 'true', go.tag = 'json:"item_ids"')
 
+    5: optional i64 expected_run_id (api.body = 'expected_run_id', api.js_conv = 'true', go.tag = 'json:"expected_run_id,omitempty"')
+
     100: optional map<string, string> ext (api.body = 'ext')
 
     255: optional base.Base Base
@@ -893,7 +897,11 @@ struct RetryExperimentOApiResponse {
 }
 
 struct RetryExperimentOpenAPIData {
-    3: optional i64 run_id
+    3: optional i64 run_id (api.js_conv = 'true', go.tag = 'json:"run_id,omitempty"')
+    5: optional i32 accepted_count
+    // Keep an explicit empty list in a current-run result.
+    6: optional list<experiment.RetryRejectedItem> rejected_items (go.tag = 'json:"rejected_items"')
+    7: optional i64 snapshot_at_ms (api.js_conv = 'true', go.tag = 'json:"snapshot_at_ms,omitempty"')
 }
 
 // KillExperimentOApiRequest 通过 OpenAPI 终止一个进行中的实验。
@@ -1334,6 +1342,7 @@ struct ValidateEvaluatorOpenAPIData {
 
 // 4.1 创建实验模板
 struct CreateExptTemplateOApiRequest {
+    25: optional experiment.VerificationConfig verification_config (api.body = 'verification_config')
     1: optional i64 workspace_id (api.body = "workspace_id", api.js_conv = "true", go.tag = 'json:"workspace_id"')
     2: optional experiment.ExptTemplateMeta meta (api.body = "meta")
     3: optional experiment.ExptTuple triple_config (api.body = "triple_config")
@@ -1406,6 +1415,7 @@ struct UpdateExptTemplateMetaOpenAPIData {
 
 // 4.4 更新实验模板
 struct UpdateExptTemplateOApiRequest {
+    25: optional experiment.VerificationConfig verification_config (api.body = 'verification_config')
     1: optional i64 template_id (api.path = "template_id", api.js_conv = "true", go.tag = 'json:"template_id"')
     2: optional i64 workspace_id (api.body = "workspace_id", api.js_conv = "true", go.tag = 'json:"workspace_id"')
     3: optional experiment.ExptTemplateMeta meta (api.body = "meta")

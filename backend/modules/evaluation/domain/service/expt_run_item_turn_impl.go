@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/bytedance/gg/gcond"
-	"github.com/bytedance/gg/gmap"
 	"github.com/bytedance/gg/gptr"
 	"github.com/bytedance/gg/gslice"
 
@@ -24,6 +23,7 @@ import (
 	"github.com/coze-dev/coze-loop/backend/pkg/errorx"
 	"github.com/coze-dev/coze-loop/backend/pkg/json"
 	"github.com/coze-dev/coze-loop/backend/pkg/lang/goroutine"
+	"github.com/coze-dev/coze-loop/backend/pkg/lang/mem"
 	"github.com/coze-dev/coze-loop/backend/pkg/lang/ptr"
 	"github.com/coze-dev/coze-loop/backend/pkg/logs"
 )
@@ -103,6 +103,7 @@ func (e *DefaultExptTurnEvaluationImpl) Eval(ctx context.Context, etec *entity.E
 }
 
 func (e *DefaultExptTurnEvaluationImpl) CallTarget(ctx context.Context, etec *entity.ExptTurnEvalCtx) (*entity.EvalTargetRecord, error) {
+	scopeTurnEvalEvent(etec)
 	if e.skipTargetNode(etec.Expt) {
 		return &entity.EvalTargetRecord{EvalTargetOutputData: &entity.EvalTargetOutputData{OutputFields: make(map[string]*entity.Content)}}, nil
 	}
@@ -113,8 +114,7 @@ func (e *DefaultExptTurnEvaluationImpl) CallTarget(ctx context.Context, etec *en
 
 	tr := etec.ExptTurnRunResult.GetTargetResult()
 
-	if etec.Event.AsyncReportTrigger || etec.Event.AsyncEvaluatorReportTrigger {
-		etec.Event.WithCtxTargetCalled(ctx)
+	if isTurnAsyncResume(etec, false) || isTurnAsyncResume(etec, true) {
 		return tr, nil
 	}
 	if tr != nil && gptr.Indirect(tr.Status) == entity.EvalTargetRunStatusSuccess && !etec.Event.IgnoreExistedTargetResult() {
@@ -136,17 +136,52 @@ func (e *DefaultExptTurnEvaluationImpl) CallTarget(ctx context.Context, etec *en
 	return record, nil
 }
 
+// Direct turn callers also need a local event before mode-based reuse checks.
+func scopeTurnEvalEvent(etec *entity.ExptTurnEvalCtx) {
+	if etec == nil || etec.Event == nil || etec.Turn == nil || etec.Event.ResumeSource == nil || etec.Event.ResumeSource.TurnID == etec.Turn.ID {
+		return
+	}
+	// A non-source turn with cleared flags is already scoped. Keep its event
+	// identity so CallEvaluators sees CallTarget's marker after a new invoke.
+	if !etec.Event.AsyncReportTrigger && !etec.Event.AsyncEvaluatorReportTrigger {
+		return
+	}
+	itemCtx := *etec.ExptItemEvalCtx
+	itemCtx.Event = etec.Event.CloneForTurn(etec.Turn.ID)
+	etec.ExptItemEvalCtx = &itemCtx
+}
+
 func (e *DefaultExptTurnEvaluationImpl) validateEvalTargetCtx(etec *entity.ExptTurnEvalCtx) error {
-	if (etec.Event.AsyncReportTrigger || etec.Event.AsyncEvaluatorReportTrigger) && etec.ExptTurnRunResult.GetTargetResult() == nil {
+	if (isTurnAsyncResume(etec, false) || isTurnAsyncResume(etec, true)) && etec.ExptTurnRunResult.GetTargetResult() == nil {
 		return errorx.NewByCode(errno.CommonInternalErrorCode, errorx.WithExtraMsg("target result must not be nil in async reported event"))
 	}
 	return nil
+}
+
+func isTurnAsyncResume(etec *entity.ExptTurnEvalCtx, evaluator bool) bool {
+	if etec == nil || etec.Event == nil {
+		return false
+	}
+	if source := etec.Event.ResumeSource; source != nil && (etec.Turn == nil || source.TurnID != etec.Turn.ID) {
+		return false
+	}
+	if evaluator {
+		return etec.Event.AsyncEvaluatorReportTrigger
+	}
+	return etec.Event.AsyncReportTrigger
 }
 
 // skipTargetNode Whether target is called is determined by the target info bound in expt;
 // ConnectorConf.TargetConf serves as the config info for executing the target, and CheckConnector completes the validity check when creating experiment.
 // 仅记录型（*Online）不需要执行对象，跳过 target 节点
 func (e *DefaultExptTurnEvaluationImpl) skipTargetNode(expt *entity.Experiment) bool {
+	return shouldSkipTargetNode(expt)
+}
+
+func shouldSkipTargetNode(expt *entity.Experiment) bool {
+	if expt == nil {
+		return true
+	}
 	if expt.TargetVersionID == 0 {
 		return true
 	}
@@ -280,7 +315,7 @@ func (e *DefaultExptTurnEvaluationImpl) callTarget(ctx context.Context, etec *en
 		return nil, err
 	}
 
-	ext := gmap.Clone(etec.Ext)
+	ext := entity.WithoutManualRetryExt(etec.Ext)
 	if targetConf.IngressConf != nil && targetConf.IngressConf.CustomConf != nil {
 		for _, fc := range targetConf.IngressConf.CustomConf.FieldConfs {
 			if fc.FieldName == consts.FieldAdapterBuiltinFieldNameRuntimeParam {
@@ -300,25 +335,54 @@ func (e *DefaultExptTurnEvaluationImpl) callTarget(ctx context.Context, etec *en
 	}
 
 	var targetRecord *entity.EvalTargetRecord
+	var typedVerification *entity.VerificationConfig
+	if etec.Expt.EvalConf != nil {
+		typedVerification = etec.Expt.EvalConf.VerificationConfig
+	}
+	verificationConfig, cleanedRuntime, verificationErr := entity.ResolveVerificationConfig(
+		typedVerification, entity.VerificationAgent(etec.Expt.Target), ext[consts.TargetExecuteExtRuntimeParamKey])
+	if verificationErr != nil {
+		return nil, verificationErr
+	}
+	if verificationConfig != nil {
+		if etec.Expt.EvalConf != nil && etec.Expt.EvalConf.RunModeConfig != nil {
+			return nil, fmt.Errorf("verification_config and run_mode_config are mutually exclusive")
+		}
+		if ext == nil {
+			ext = make(map[string]string)
+		}
+		ext[consts.TargetExecuteExtRuntimeParamKey] = cleanedRuntime
+	}
 	etc := &entity.ExecuteTargetCtx{
-		ExperimentID:    gptr.Of(etec.Event.ExptID),
-		ExperimentRunID: gptr.Of(etec.Event.ExptRunID),
-		ItemID:          etec.EvalSetItem.ItemID,
-		TurnID:          etec.Turn.ID,
-		LogID:           logs.GetLogID(ctx),
-		ItemMeta:        buildEvalSetItemMeta(etec),
-		ExptGroupKey:    etec.Expt.ExperimentGroupKey,
+		VerificationConfig: verificationConfig,
+		ExperimentID:       gptr.Of(etec.Event.ExptID),
+		ExperimentRunID:    gptr.Of(etec.Event.ExptRunID),
+		ItemID:             etec.EvalSetItem.ItemID,
+		TurnID:             etec.Turn.ID,
+		LogID:              logs.GetLogID(ctx),
+		ItemMeta:           buildEvalSetItemMeta(etec),
+		ExptGroupKey:       etec.Expt.ExperimentGroupKey,
 		// ★ 恒取事件里的实验空间, **不要**从 ItemConfig 派生。
 		// 多集执行恒用顶层 target, 而 ItemConfig 的来源空间是 per-set 的
 		// (见 ExptItemEvalCtx.TargetSourceSpaceID 的论证) —— 按 per-set 派生会重演
 		// "拿 B 的空间去加载 A 的 target" 那类错配。
-		ExptSpaceID: etec.Event.SpaceID,
+		ExptSpaceID:        etec.Event.SpaceID,
+		ExptCreatedBy:      etec.Expt.CreatedBy,
+		RunnerEnvsResolved: true,
 	}
 	if etec.Expt.EvalConf != nil {
 		etc.EnableExtractTrajectory = etec.Expt.EvalConf.EnableExtractTrajectory
+		etc.RunnerEnvs = etec.Expt.EvalConf.RunnerEnvs
+	}
+	// Provider storage clips Content in place; retain independent history for later turns.
+	var historyMessages []*entity.Message
+	if history != nil {
+		if err := mem.DeepCopy(history, &historyMessages); err != nil {
+			return nil, errorx.Wrapf(err, "copy target history")
+		}
 	}
 	etid := &entity.EvalTargetInputData{
-		HistoryMessages: history,
+		HistoryMessages: historyMessages,
 		InputFields:     inputFields,
 		Ext:             ext,
 	}
@@ -328,27 +392,41 @@ func (e *DefaultExptTurnEvaluationImpl) callTarget(ctx context.Context, etec *en
 	}
 
 	ts := time.Now()
+	makeAsyncCtx := func(recordID int64, callee string) *entity.EvalAsyncCtx {
+		return (&entity.EvalAsyncCtx{
+			Event:                   etec.Event,
+			RecordID:                recordID,
+			AsyncUnixMS:             ts.UnixMilli(),
+			Session:                 etec.Event.Session,
+			Callee:                  callee,
+			EnableExtractTrajectory: etc.EnableExtractTrajectory,
+			TargetID:                pickTargetID(etec),
+			DatasetID:               pickDatasetID(etec),
+			DatasetVersionID:        etec.EvalSetVersionID,
+			ItemKey:                 pickItemKey(etec),
+			DatasetKey:              pickDatasetKey(etec),
+			AgentName:               pickAgentName(etec),
+			ApplicationID:           pickApplicationID(etec),
+		}).Clone()
+	}
+	preparedID := int64(0)
+	etc.PrepareAsyncContext = func(ctx context.Context, recordID int64, callee string) error {
+		if err := PrepareSandboxAsyncContext(ctx, e.evalAsyncRepo, makeAsyncCtx(recordID, callee)); err != nil {
+			return err
+		}
+		preparedID = recordID
+		return nil
+	}
 	targetRecord, callee, err := e.evalTargetService.AsyncExecuteTarget(ctx, spaceID, etec.Expt.Target.ID, etec.Expt.Target.EvalTargetVersion.ID, etc, etid)
 	if err != nil {
 		return nil, err
 	}
-
-	if err := e.evalAsyncRepo.SetEvalAsyncCtx(ctx, strconv.FormatInt(targetRecord.ID, 10), &entity.EvalAsyncCtx{
-		Event:                   etec.Event,
-		RecordID:                targetRecord.ID,
-		AsyncUnixMS:             ts.UnixMilli(),
-		Session:                 etec.Event.Session,
-		Callee:                  callee,
-		EnableExtractTrajectory: etc.EnableExtractTrajectory,
-		TargetID:                pickTargetID(etec),
-		DatasetID:               pickDatasetID(etec),
-		DatasetVersionID:        etec.EvalSetVersionID,
-		ItemKey:                 pickItemKey(etec),
-		DatasetKey:              pickDatasetKey(etec),
-		AgentName:               pickAgentName(etec),
-		ApplicationID:           pickApplicationID(etec),
-	}); err != nil {
-		return nil, err
+	// Legacy targets still register after execution. Windows must not overwrite
+	// an early callback's context, original clock, or replay state here.
+	if preparedID != targetRecord.ID {
+		if err := e.evalAsyncRepo.SetEvalAsyncCtx(ctx, strconv.FormatInt(targetRecord.ID, 10), makeAsyncCtx(targetRecord.ID, callee)); err != nil {
+			return nil, err
+		}
 	}
 
 	return targetRecord, nil
@@ -424,11 +502,12 @@ func pickApplicationID(etec *entity.ExptTurnEvalCtx) string {
 }
 
 func (e *DefaultExptTurnEvaluationImpl) CallEvaluators(ctx context.Context, etec *entity.ExptTurnEvalCtx, targetResult *entity.EvalTargetRecord) ([]*entity.EvaluatorRecord, error) {
+	scopeTurnEvalEvent(etec)
 	if e.skipEvaluatorNode(etec.Expt) {
 		return nil, nil
 	}
 
-	if etec.Event.AsyncEvaluatorReportTrigger {
+	if isTurnAsyncResume(etec, true) || (isTurnAsyncResume(etec, false) && len(etec.ExptTurnRunResult.EvaluatorResults) > 0) {
 		logs.CtxInfo(ctx, "CallEvaluators skip re-run due to async report trigger, return existing evaluator results: %d", len(etec.ExptTurnRunResult.EvaluatorResults))
 		return etec.ExptTurnRunResult.EvaluatorResults, nil
 	}
@@ -449,6 +528,13 @@ func (e *DefaultExptTurnEvaluationImpl) CallEvaluators(ctx context.Context, etec
 	expt := etec.Expt
 	evaluatorResults := make([]*entity.EvaluatorRecord, 0, len(expt.Evaluators))
 	pendingEvaluatorVersionIDs := make([]int64, 0, len(expt.Evaluators))
+	if !etec.Event.IgnoreExistedEvaluatorResult(ctx) {
+		for _, record := range etec.ExptTurnRunResult.EvaluatorResults {
+			if record != nil && record.SourceType == entity.EvaluatorRecordSourceTypeInline && (record.Status == entity.EvaluatorRunStatusSuccess || record.Status == entity.EvaluatorRunStatusAsyncInvoking) {
+				evaluatorResults = append(evaluatorResults, record)
+			}
+		}
+	}
 
 	for _, evaluatorVersion := range expt.Evaluators {
 		versionID := evaluatorVersion.GetEvaluatorVersionID()
@@ -472,7 +558,10 @@ func (e *DefaultExptTurnEvaluationImpl) CallEvaluators(ctx context.Context, etec
 	}
 
 	if err := e.CheckBenefit(ctx, etec.Event.ExptID, etec.Event.SpaceID, etec.Expt.CreditCost == entity.CreditCostFree, etec.Event.Session); err != nil {
-		return nil, err
+		if len(evaluatorResults) == 0 {
+			return nil, err
+		}
+		return evaluatorResults, err
 	}
 
 	runEvalRes, evalErr := e.callEvaluators(ctx, pendingEvaluatorVersionIDs, etec, targetResult, etec.History)
@@ -582,12 +671,12 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluators(ctx context.Context, exec
 
 		ec := evaluatorsConf.GetEvaluatorConf(versionID)
 		if ec == nil {
-			return nil, fmt.Errorf("expt's evaluator conf not found, evaluator_version_id: %d", versionID)
+			return collector.records, fmt.Errorf("expt's evaluator conf not found, evaluator_version_id: %d", versionID)
 		}
 
 		inputData, err := e.buildEvaluatorInputData(ctx, evalSetSpaceID, ev.EvaluatorType, ec, turn, targetFields, ev.GetInputSchemas(), etec.Ext, expt.EvalConf)
 		if err != nil {
-			return nil, err
+			return collector.records, err
 		}
 
 		// 闭包捕获：必须在 Add 前将当前迭代的变量复制到局部变量，否则 goroutine 执行时可能读到最后一次循环的值
@@ -606,7 +695,7 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluators(ctx context.Context, exec
 			ExperimentRunID:    etec.Event.ExptRunID,
 			ItemID:             item.ItemID,
 			TurnID:             turn.ID,
-			Ext:                etec.Ext,
+			Ext:                entity.WithoutManualRetryExt(etec.Ext),
 		}); interceptErr != nil {
 			logs.CtxWarn(ctx, "[CallEvaluators] ShouldInterceptEvaluator failed, evaluator_version_id: %d, err: %v", evForCapture.GetEvaluatorVersionID(), interceptErr)
 		} else if intercepted {
@@ -623,7 +712,7 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluators(ctx context.Context, exec
 			ExperimentRunID:    etec.Event.ExptRunID,
 			ItemID:             item.ItemID,
 			TurnID:             turn.ID,
-			Ext:                etec.Ext,
+			Ext:                entity.WithoutManualRetryExt(etec.Ext),
 			EvaluatorRunConf:   ecForCapture.RunConf,
 		}
 
@@ -704,6 +793,13 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 	}
 
 	// 按 versionID 建一个 Evaluator 索引, 用于 ItemConfig 循环里复用 (type/inputSchema 等元数据)。
+	if !etec.Event.IgnoreExistedEvaluatorResult(ctx) {
+		for _, record := range etec.ExptTurnRunResult.EvaluatorResults {
+			if record != nil && record.SourceType == entity.EvaluatorRecordSourceTypeInline && (record.Status == entity.EvaluatorRunStatusSuccess || record.Status == entity.EvaluatorRunStatusAsyncInvoking) {
+				collector.store(record)
+			}
+		}
+	}
 	evByVer := make(map[int64]*entity.Evaluator, len(expt.Evaluators))
 	for _, ev := range expt.Evaluators {
 		if ev != nil {
@@ -809,7 +905,7 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 				SourceType:         entity.EvaluatorRecordSourceTypeBuiltin,
 			})
 			if serr != nil {
-				return nil, serr
+				return collector.records, serr
 			}
 			collector.store(skippedRecord)
 			continue
@@ -827,11 +923,11 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 
 		ev := evByVer[versionID]
 		if ev == nil {
-			return nil, fmt.Errorf("expt evaluator not found, evaluator_version_id: %d", versionID)
+			return collector.records, fmt.Errorf("expt evaluator not found, evaluator_version_id: %d", versionID)
 		}
 		ec := evaluatorsConf.GetEvaluatorConf(versionID)
 		if ec == nil {
-			return nil, fmt.Errorf("expt's evaluator conf not found, evaluator_version_id: %d", versionID)
+			return collector.records, fmt.Errorf("expt's evaluator conf not found, evaluator_version_id: %d", versionID)
 		}
 
 		// per-alias 动态参数: 用 icConf.DynamicParam 合成 RunConf 覆盖静态 ec.RunConf;
@@ -849,7 +945,7 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 
 		inputData, err := e.buildEvaluatorInputData(ctx, evalSetSpaceID, ev.EvaluatorType, ecForBuild, turn, targetFields, ev.GetInputSchemas(), etec.Ext, expt.EvalConf)
 		if err != nil {
-			return nil, err
+			return collector.records, err
 		}
 
 		pending = append(pending, pendingTask{
@@ -863,12 +959,12 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 	}
 
 	if err := e.CheckBenefit(ctx, etec.Event.ExptID, etec.Event.SpaceID, etec.Expt.CreditCost == entity.CreditCostFree, etec.Event.Session); err != nil {
-		return nil, err
+		return collector.records, err
 	}
 
 	pool, err := goroutine.NewPool(evaluatorsConf.GetEvaluatorConcurNum())
 	if err != nil {
-		return nil, err
+		return collector.records, err
 	}
 
 	for idx := range pending {
@@ -889,7 +985,7 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 			ExperimentRunID:    etec.Event.ExptRunID,
 			ItemID:             item.ItemID,
 			TurnID:             turn.ID,
-			Ext:                etec.Ext,
+			Ext:                entity.WithoutManualRetryExt(etec.Ext),
 			Alias:              aliasForCapture,
 			SourceType:         entity.EvaluatorRecordSourceTypeBuiltin,
 		}); interceptErr != nil {
@@ -922,7 +1018,7 @@ func (e *DefaultExptTurnEvaluationImpl) callEvaluatorsByItemConfig(
 				ExperimentRunID:    etec.Event.ExptRunID,
 				ItemID:             item.ItemID,
 				TurnID:             turn.ID,
-				Ext:                etec.Ext,
+				Ext:                entity.WithoutManualRetryExt(etec.Ext),
 				EvaluatorRunConf:   runConfForCapture,
 				Alias:              aliasForCapture,
 				SourceType:         entity.EvaluatorRecordSourceTypeBuiltin,
@@ -964,16 +1060,16 @@ func (e *DefaultExptTurnEvaluationImpl) asyncCallEvaluatorWithAlias(
 		ExperimentRunID:    etec.Event.ExptRunID,
 		ItemID:             etec.EvalSetItem.ItemID,
 		TurnID:             etec.Turn.ID,
-		Ext:                etec.Ext,
+		Ext:                entity.WithoutManualRetryExt(etec.Ext),
 		EvaluatorRunConf:   runConf,
 		Alias:              alias,
 		SourceType:         entity.EvaluatorRecordSourceTypeBuiltin,
-		AsyncCtx: &entity.EvalAsyncCtx{
+		AsyncCtx: (&entity.EvalAsyncCtx{
 			Event:              etec.Event,
 			Session:            etec.Event.Session,
 			EvaluatorVersionID: ev.GetEvaluatorVersionID(),
 			ResumeReady:        false,
-		},
+		}).Clone(),
 	})
 	if evaluatorRecord != nil {
 		collector.store(evaluatorRecord)
@@ -1003,14 +1099,14 @@ func (e *DefaultExptTurnEvaluationImpl) asyncCallEvaluator(
 		ExperimentRunID:    etec.Event.ExptRunID,
 		ItemID:             etec.EvalSetItem.ItemID,
 		TurnID:             etec.Turn.ID,
-		Ext:                etec.Ext,
+		Ext:                entity.WithoutManualRetryExt(etec.Ext),
 		EvaluatorRunConf:   ec.RunConf,
-		AsyncCtx: &entity.EvalAsyncCtx{
+		AsyncCtx: (&entity.EvalAsyncCtx{
 			Event:              etec.Event,
 			Session:            etec.Event.Session,
 			EvaluatorVersionID: ev.GetEvaluatorVersionID(),
 			ResumeReady:        false,
-		},
+		}).Clone(),
 	}
 	evaluatorRecord, err := e.evaluatorService.AsyncRunEvaluator(ctx, asyncReq)
 	if evaluatorRecord != nil {
@@ -1255,7 +1351,7 @@ func (e *DefaultExptTurnEvaluationImpl) getContentByJsonPath(content *entity.Con
 }
 
 func (e *DefaultExptTurnEvaluationImpl) buildEvaluatorInputDataExt(ext map[string]string, runConf *entity.EvaluatorRunConfig, evalConf *entity.EvaluationConfiguration) map[string]string {
-	builtExt := gmap.Clone(ext)
+	builtExt := entity.WithoutManualRetryExt(ext)
 	if builtExt == nil {
 		builtExt = make(map[string]string)
 	}

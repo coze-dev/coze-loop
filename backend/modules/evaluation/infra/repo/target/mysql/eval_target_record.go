@@ -76,6 +76,9 @@ func (e *EvalTargetRecordDAOImpl) Create(ctx context.Context, record *model.Targ
 
 func (e *EvalTargetRecordDAOImpl) GetByIDAndSpaceID(ctx context.Context, recordID, spaceID int64) (*model.TargetRecord, error) {
 	q := e.query
+	if contexts.CtxWriteDB(ctx) {
+		q = q.WriteDB()
+	}
 	first, err := q.WithContext(ctx).TargetRecord.Where(q.TargetRecord.SpaceID.Eq(spaceID), q.TargetRecord.ID.Eq(recordID), q.TargetRecord.DeletedAt.IsNull()).First()
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -200,8 +203,12 @@ func (e *EvalTargetRecordDAOImpl) ListRecordsByRunItems(ctx context.Context, spa
 	if len(itemIDs) == 0 {
 		return nil, nil
 	}
-	q := e.query.TargetRecord
-	records, err := e.query.WithContext(ctx).TargetRecord.
+	query := e.query
+	if contexts.CtxWriteDB(ctx) {
+		query = query.WriteDB()
+	}
+	q := query.TargetRecord
+	records, err := query.WithContext(ctx).TargetRecord.
 		Select(
 			q.ID,
 			q.ItemID,

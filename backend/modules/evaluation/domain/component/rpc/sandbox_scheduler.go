@@ -87,7 +87,8 @@ const (
 	// SandboxResourceTypeSandbox = sandbox(0)，默认，Linux 沙箱；未显式设置即此值，保持原行为不变。
 	SandboxResourceTypeSandbox SandboxResourceType = 0
 	// SandboxResourceTypeMacVM = mac_vm(1)，从 warm pool 租借的 Mac VM。
-	SandboxResourceTypeMacVM SandboxResourceType = 1
+	SandboxResourceTypeMacVM   SandboxResourceType = 1
+	SandboxResourceTypeWindows SandboxResourceType = 3
 )
 
 // ---------- Domain ----------
@@ -182,6 +183,8 @@ type SandboxRunResponse struct {
 	ExecuteID string
 	// SessionID 仅在 SandboxRunRequest.Sync=true 时返回；异步模式下 session 未创建，值为空。
 	SessionID string
+	// SandboxDomainSuffix 本次 session 实际落区的沙箱域名后缀
+	SandboxDomainSuffix string
 }
 
 // SandboxGetRequest 查询执行请求。
@@ -212,6 +215,8 @@ type SandboxDestroyRequest struct {
 	DestroyType SandboxDestroyType
 	ExecuteIDs  []string
 	WorkspaceID int64
+	// SourceWorkspaceID 用于适配器回收来源空间的配置和账号，不传给调度服务。
+	SourceWorkspaceID int64
 	// ZombieTimeout 标记本次销毁是否由 SandboxAgent zombie 超时触发；
 	// 具体收尾命令的拼接由调用侧适配器实现，backend 不感知命令内容。
 	ZombieTimeout bool

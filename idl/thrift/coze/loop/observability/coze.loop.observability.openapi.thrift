@@ -106,12 +106,15 @@ struct SearchTraceOApiData {
 
 struct SearchTraceTreeOApiRequest {
     1: optional i64 workspace_id (api.js_conv='true', go.tag='json:"workspace_id"', api.body="workspace_id")
+    2: optional string logid (api.body="logid")
     3: optional string trace_id (go.tag='json:"trace_id"', api.body="trace_id")
     4: optional i64 start_time (api.js_conv='true', go.tag='json:"start_time"', api.body="start_time") // ms
     5: optional i64 end_time (api.js_conv='true', go.tag='json:"end_time"', api.body="end_time") // ms
     6: required i32 limit (api.body="limit")
     8: optional common.PlatformType platform_type (api.body="platform_type")
     10: optional filter.FilterFields filters (api.body="filters")
+    11: optional i32 page_size (api.body="page_size") // 0 defaults to 10; 1-10000 overrides limit
+    12: optional string page_token (api.body="page_token")
 
     254: optional extra.Extra extra (agw.source="not_body_struct")
     255: optional base.Base Base

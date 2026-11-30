@@ -6,9 +6,12 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
+	"github.com/bytedance/gg/gptr"
 	"gorm.io/gen"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/hints"
 	"gorm.io/plugin/dbresolver"
@@ -16,6 +19,7 @@ import (
 	"github.com/coze-dev/coze-loop/backend/infra/db"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/consts"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/entity"
+	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/repo"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/infra/repo/experiment/mysql/gorm_gen/model"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/infra/repo/experiment/mysql/gorm_gen/query"
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/contexts"
@@ -26,6 +30,10 @@ import (
 
 //go:generate  mockgen -destination=mocks/expt_item_result.go  -package mocks . IExptItemResultDAO
 type IExptItemResultDAO interface {
+	ScanIncompleteDispatchObservations(ctx context.Context, spaceID, exptID, runID int64) ([]*repo.ExptDispatchObservation, error)
+	ScanCurrentRequests(ctx context.Context, spaceID, exptID, runID int64, retryFirst bool) ([]*entity.ExptItemCurrentRequest, error)
+	GetCurrentRequest(ctx context.Context, spaceID, exptID, runID, itemID int64) (*entity.ExptItemCurrentRequest, error)
+	MarkProcessingIfCurrent(ctx context.Context, spaceID, exptID, runID, itemID int64, requestID string) (bool, error)
 	BatchGet(ctx context.Context, spaceID, exptID int64, itemIDs []int64, opts ...db.Option) ([]*model.ExptItemResult, error)
 	BatchCreateNX(ctx context.Context, itemResults []*model.ExptItemResult, opts ...db.Option) error
 	ScanItemResults(ctx context.Context, exptID, cursor, limit int64, status []int32, spaceID int64, opts ...db.Option) (results []*model.ExptItemResult, ncursor int64, err error)
@@ -39,6 +47,12 @@ type IExptItemResultDAO interface {
 	// CountItemsByStatus 按 status 聚合该实验的 item 行数，返回 status -> 行数。
 	// 供 expt_stats 计数行的对账使用：主表是完成侧记账的锚点，所以要对账就得以它为准。
 	CountItemsByStatus(ctx context.Context, spaceID, exptID int64, opts ...db.Option) (map[int32]int64, error)
+	// CountItemsByBackflowStatus 按 backflow_status 聚合该实验的 item 行数，返回 backflow_status -> 行数。
+	// 与 CountItemsByStatus 同形，只换聚合列；走 idx_expt_backflow_status。
+	CountItemsByBackflowStatus(ctx context.Context, spaceID, exptID int64, opts ...db.Option) (map[int32]int64, error)
+	// ListItemIDsByBackflowStatus 取该实验中回流状态命中给定集合的 item_id。
+	// 供「按回流状态筛选」把白名单下推给结果加速器（accelerator 只认 item 粒度）。
+	ListItemIDsByBackflowStatus(ctx context.Context, spaceID, exptID int64, backflowStatuses []int32, opts ...db.Option) ([]int64, error)
 	GetMaxItemIdxByExptID(ctx context.Context, exptID, spaceID int64, opts ...db.Option) (int32, error)
 
 	BatchCreateNXRunLogs(ctx context.Context, itemRunLogs []*model.ExptItemResultRunLog, opts ...db.Option) error
@@ -47,6 +61,7 @@ type IExptItemResultDAO interface {
 	// UpdateItemRunLogIfNotTerminal 与 UpdateItemRunLog 相同，但 WHERE 追加 status <> Terminal，
 	// 用一条原子 UPDATE 保证「Terminal 是吸收态」，替代「先 SELECT 判定再写」的非原子实现。
 	UpdateItemRunLogIfNotTerminal(ctx context.Context, exptID, exptRunID int64, itemID []int64, ufields map[string]any, spaceID int64, opts ...db.Option) error
+	SetTerminalQuotaReservationState(ctx context.Context, spaceID, exptID, exptRunID, itemID int64, expectedRequestID string, state entity.QuotaReservationState, opts ...db.Option) (bool, error)
 	GetItemRunLog(ctx context.Context, exptID, exptRunID, itemID, spaceID int64, opts ...db.Option) (*model.ExptItemResultRunLog, error)
 	MGetItemRunLog(ctx context.Context, exptID, exptRunID int64, itemIDs []int64, spaceID int64, opts ...db.Option) ([]*model.ExptItemResultRunLog, error)
 }
@@ -59,6 +74,12 @@ func NewExptItemResultDAO(db db.Provider) IExptItemResultDAO {
 	return &exptItemResultDAOImpl{
 		provider: db,
 	}
+}
+
+// Cleanup shares dispatch's canonical/run-log observation, never a later
+// canonical token paired with an earlier run-log status.
+func (dao *exptItemResultDAOImpl) ScanIncompleteDispatchObservations(ctx context.Context, spaceID, exptID, runID int64) ([]*repo.ExptDispatchObservation, error) {
+	return (&exptItemDispatchDAOImpl{db: dao.provider}).dispatchObservations(ctx, spaceID, exptID, runID, nil, true)
 }
 
 func (dao *exptItemResultDAOImpl) BatchGet(ctx context.Context, spaceID, exptID int64, itemIDs []int64, opts ...db.Option) ([]*model.ExptItemResult, error) {
@@ -74,7 +95,47 @@ func (dao *exptItemResultDAOImpl) BatchGet(ctx context.Context, spaceID, exptID 
 	return finds, nil
 }
 
+func newRunItemResultFields(item *model.ExptItemResult, next int64, ufields map[string]any) (map[string]any, error) {
+	fields := make(map[string]any, len(ufields)+1)
+	for key, value := range ufields {
+		fields[key] = value
+	}
+	if item.ExptRunID != next {
+		ext, err := entity.ParseExptItemResultExt(gptr.Indirect(item.Ext))
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := ext[entity.ManualRetryExtKey]; exists {
+			delete(ext, entity.ManualRetryExtKey)
+			raw, err := json.Marshal(ext)
+			if err != nil {
+				return nil, err
+			}
+			fields["ext"] = raw
+		}
+	}
+	return fields, nil
+}
+
 func (dao *exptItemResultDAOImpl) UpdateItemsResult(ctx context.Context, spaceID, exptID int64, itemIDs []int64, ufields map[string]any, opts ...db.Option) error {
+	if next, ok := ufields["expt_run_id"].(int64); ok && next > 0 {
+		return dao.provider.Transaction(ctx, func(tx *gorm.DB) error {
+			var items []model.ExptItemResult
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("space_id=? AND expt_id=? AND item_id IN ?", spaceID, exptID, itemIDs).Order("item_id").Find(&items).Error; err != nil {
+				return err
+			}
+			for _, item := range items {
+				fields, err := newRunItemResultFields(&item, next, ufields)
+				if err != nil {
+					return err
+				}
+				if err := tx.Model(&model.ExptItemResult{}).Where("id=? AND space_id=? AND expt_id=?", item.ID, spaceID, exptID).Updates(fields).Error; err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		}, opts...)
+	}
 	db := dao.provider.NewSession(ctx, opts...)
 	q := query.Use(db).ExptItemResult
 	_, err := q.WithContext(ctx).
@@ -101,6 +162,9 @@ func (dao *exptItemResultDAOImpl) CountItemsByStatus(ctx context.Context, spaceI
 	}
 	var rows []*row
 	session := dao.provider.NewSession(ctx, opts...)
+	if contexts.CtxWriteDB(ctx) {
+		session = session.Clauses(dbresolver.Write)
+	}
 	if err := session.Model(&model.ExptItemResult{}).
 		Select("status, count(*) as cnt").
 		Where("space_id = ? AND expt_id = ?", spaceID, exptID).
@@ -118,6 +182,55 @@ func (dao *exptItemResultDAOImpl) CountItemsByStatus(ctx context.Context, spaceI
 	return out, nil
 }
 
+// CountItemsByBackflowStatus 一条 GROUP BY 拿到该实验 item 的回流状态分布。
+//
+// 与 CountItemsByStatus 完全同形，只换聚合列，走 idx_expt_backflow_status
+// (space_id, expt_id, backflow_status)。刻意按需聚合而不另建计数列：
+// 增量计数在事件丢失/重复时会漂，而这张表本身就是回流状态的唯一权威源。
+func (dao *exptItemResultDAOImpl) CountItemsByBackflowStatus(ctx context.Context, spaceID, exptID int64, opts ...db.Option) (map[int32]int64, error) {
+	type row struct {
+		BackflowStatus int32 `gorm:"column:backflow_status"`
+		Cnt            int64 `gorm:"column:cnt"`
+	}
+	var rows []*row
+	session := dao.provider.NewSession(ctx, opts...)
+	if err := session.Model(&model.ExptItemResult{}).
+		Select("backflow_status, count(*) as cnt").
+		Where("space_id = ? AND expt_id = ?", spaceID, exptID).
+		Group("backflow_status").
+		Find(&rows).Error; err != nil {
+		return nil, errorx.Wrapf(err, "CountItemsByBackflowStatus fail, expt_id: %v", exptID)
+	}
+	out := make(map[int32]int64, len(rows))
+	for _, r := range rows {
+		if r == nil {
+			continue
+		}
+		out[r.BackflowStatus] = r.Cnt
+	}
+	return out, nil
+}
+
+// ListItemIDsByBackflowStatus 取回流状态命中给定集合的 item_id 列表。
+//
+// 用途是把「按回流状态筛选」下推给结果加速器：加速器只支持 item 粒度的 ID 白名单，
+// 所以先在本表按 idx_expt_backflow_status 收敛出 item_id，再塞给 accelerator。
+// 命中量可能很大，调用方需自行设阈值并在超限时降级（降级后 total 是估算值，
+// MUST NOT 当精确值返回）。
+func (dao *exptItemResultDAOImpl) ListItemIDsByBackflowStatus(ctx context.Context, spaceID, exptID int64, backflowStatuses []int32, opts ...db.Option) ([]int64, error) {
+	if len(backflowStatuses) == 0 {
+		return nil, nil
+	}
+	var itemIDs []int64
+	session := dao.provider.NewSession(ctx, opts...)
+	if err := session.Model(&model.ExptItemResult{}).
+		Where("space_id = ? AND expt_id = ? AND backflow_status IN ?", spaceID, exptID, backflowStatuses).
+		Pluck("item_id", &itemIDs).Error; err != nil {
+		return nil, errorx.Wrapf(err, "ListItemIDsByBackflowStatus fail, expt_id: %v", exptID)
+	}
+	return itemIDs, nil
+}
+
 func (dao *exptItemResultDAOImpl) GetItemTurnResults(ctx context.Context, spaceID, exptID, itemID int64, opts ...db.Option) ([]*model.ExptTurnResult, error) {
 	db := dao.provider.NewSession(ctx, opts...)
 	q := query.Use(db).ExptTurnResult
@@ -133,6 +246,9 @@ func (dao *exptItemResultDAOImpl) MGetItemTurnResults(ctx context.Context, space
 		return nil, nil
 	}
 	db := dao.provider.NewSession(ctx, opts...)
+	if contexts.CtxWriteDB(ctx) {
+		db = db.Clauses(dbresolver.Write)
+	}
 	q := query.Use(db).ExptTurnResult
 	found, err := q.WithContext(ctx).Where(q.SpaceID.Eq(spaceID), q.ExptID.Eq(exptID), q.ItemID.In(itemIDs...)).Find()
 	if err != nil {
@@ -181,6 +297,9 @@ func (dao *exptItemResultDAOImpl) GetItemRunLog(ctx context.Context, exptID, exp
 
 func (dao *exptItemResultDAOImpl) MGetItemRunLog(ctx context.Context, exptID, exptRunID int64, itemIDs []int64, spaceID int64, opts ...db.Option) ([]*model.ExptItemResultRunLog, error) {
 	db := dao.provider.NewSession(ctx, opts...)
+	if contexts.CtxWriteDB(ctx) {
+		db = db.Clauses(dbresolver.Write)
+	}
 	q := query.Use(db).ExptItemResultRunLog
 	found, err := q.WithContext(ctx).
 		Where(q.SpaceID.Eq(spaceID),
@@ -243,6 +362,99 @@ func (dao *exptItemResultDAOImpl) UpdateItemRunLogIfNotTerminal(ctx context.Cont
 	return nil
 }
 
+// SetTerminalQuotaReservationState 以请求身份为条件，CAS 更新**终态行**的额度预占投影。
+//
+// 它只服务于终止路径的资源对账，两个方向共用一套原子判定：
+//   - Reserved：终止时资源释放失败，给终态行打上「仍欠一次释放」的持久标记。
+//     运行中被终止的 item 投影本来是 none、账本里的 reservation 却还在，只靠投影
+//     无从发现；标记让它变成调度拍可扫描的状态。
+//   - None：调度拍确认账本已不再持有该 item 后清除标记。不清理的话，
+//     ScanEvalItems 会把「终态 + reserved」同时算成 incomplete 与 complete，
+//     run 因 incomplete>0 永久 nextTick（B1），还永久吃掉一个并发名额。
+//
+// 三个条件缺一不可，它们是「不误删别人的 reservation」的全部保证：
+//  1. canonical.expt_run_id == runID：换 run 后旧 run 的调用直接不命中；
+//  2. canonical.ext 里的 manual retry 请求号与 expectedRequestID 逐字相等：
+//     新 manual attempt 会换请求号，旧观测不能顺手把新预占改掉；
+//  3. run log 必须已终态，且 CAS 带旧值：Queueing/Processing 的投影归 dispatch 的
+//     Claim/Reset/Start 管，越过它们改写会放掉仍在队列/执行中的真实预占。
+//
+// 行已不是本次观测的身份时返回 (false, nil)：调用方把它当作「无需处理」，不是错误。
+func (dao *exptItemResultDAOImpl) SetTerminalQuotaReservationState(ctx context.Context, spaceID, exptID, exptRunID, itemID int64, expectedRequestID string, state entity.QuotaReservationState, opts ...db.Option) (bool, error) {
+	if state != entity.QuotaReservationStateNone && state != entity.QuotaReservationStateReserved {
+		return false, fmt.Errorf("invalid terminal quota reservation state")
+	}
+	changed := false
+	err := dao.provider.Transaction(ctx, func(tx *gorm.DB) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Canonical before run log, matching every execution/termination writer.
+		var canonical model.ExptItemResult
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("space_id=? AND expt_id=? AND item_id=? AND deleted_at IS NULL", spaceID, exptID, itemID).
+			Take(&canonical).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if canonical.ExptRunID != exptRunID {
+			return nil
+		}
+		ext, err := entity.ParseExptItemResultExt(gptr.Indirect(canonical.Ext))
+		if err != nil {
+			return err
+		}
+		manual, err := entity.ParseManualRetryContext(ext)
+		if err != nil {
+			return err
+		}
+		request := ""
+		if manual != nil {
+			if manual.RunID != exptRunID {
+				return nil
+			}
+			request = manual.RequestID
+		}
+		if request != expectedRequestID {
+			return nil
+		}
+		var log model.ExptItemResultRunLog
+		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("space_id=? AND expt_id=? AND expt_run_id=? AND item_id=? AND deleted_at IS NULL", spaceID, exptID, exptRunID, itemID).
+			Take(&log).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !entity.IsItemRunFinished(entity.ItemRunState(log.Status)) {
+			return nil
+		}
+		if log.QuotaReservationState == int32(state) {
+			return nil
+		}
+		result := tx.Model(&model.ExptItemResultRunLog{}).
+			Where("id=? AND status=? AND quota_reservation_state=?", log.ID, log.Status, log.QuotaReservationState).
+			Update("quota_reservation_state", int32(state))
+		if result.Error != nil {
+			return result.Error
+		}
+		changed = result.RowsAffected == 1
+		return nil
+	}, db.WithMaster())
+	if err != nil {
+		return false, errorx.Wrapf(err, "ExptItemResultRepo.SetTerminalQuotaReservationState failed, expt_id: %v, run_id: %v, item_id: %v", exptID, exptRunID, itemID)
+	}
+	if changed {
+		logs.CtxWarn(ctx, "[TerminationRecovery] terminal quota reservation projection updated, expt_id: %v, expt_run_id: %v, item_id: %v, request_id: %v, state: %v", exptID, exptRunID, itemID, expectedRequestID, state)
+	}
+	return changed, nil
+}
+
 func (dao *exptItemResultDAOImpl) ScanItemResults(ctx context.Context, exptID, cursor, limit int64, status []int32, spaceID int64, opts ...db.Option) (results []*model.ExptItemResult, ncursor int64, err error) {
 	if len(status) == 0 {
 		return nil, 0, fmt.Errorf("ExptItemResultRepo.ScanItemResults with null status")
@@ -296,6 +508,9 @@ func (dao *exptItemResultDAOImpl) MGetItemResults(ctx context.Context, spaceID, 
 
 func (dao *exptItemResultDAOImpl) ListItemResultsByExptID(ctx context.Context, exptID, spaceID int64, page entity.Page, desc bool) ([]*model.ExptItemResult, int64, error) {
 	db := dao.provider.NewSession(ctx)
+	if contexts.CtxWriteDB(ctx) {
+		db = db.Clauses(dbresolver.Write)
+	}
 	q := query.Use(db).ExptItemResult
 	conds := []gen.Condition{
 		q.SpaceID.Eq(spaceID),
@@ -361,6 +576,9 @@ func (dao *exptItemResultDAOImpl) ScanItemRunLogs(ctx context.Context, exptID, e
 		filter = &entity.ExptItemRunLogFilter{}
 	}
 	session := dao.provider.NewSession(ctx, opts...)
+	if contexts.CtxWriteDB(ctx) {
+		session = session.Clauses(dbresolver.Write)
+	}
 
 	// RawFilter: use raw gorm.DB Where(sql, vars...) to avoid gen clause conversion / unknown clause issues.
 	if filter.RawFilter && filter.RawCond.SQL != "" {

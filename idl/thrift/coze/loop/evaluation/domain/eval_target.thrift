@@ -278,10 +278,24 @@ struct CustomAgent {
 typedef string SandboxAgentType (ts.enum="true")
 const SandboxAgentType SandboxAgentType_SingleRunCLI = "single_run_cli" // 单次运行 CLI 模式
 
-// 单/双沙箱模式；未填 / 未识别一律按 Single 处理。
+// 沙箱资源拓扑；未填 / 未识别一律按 Single 处理。
 typedef string SandboxCountMode (ts.enum="true")
-const SandboxCountMode SandboxCountMode_Single = "single" // 单沙箱执行链路
-const SandboxCountMode SandboxCountMode_Dual   = "dual"   // 先起从属沙箱拿 session id，再起主沙箱运行 sandbox-pipeline
+// 单沙箱执行链路
+const SandboxCountMode SandboxCountMode_Single = "single"
+// 先起从属沙箱拿 session id，再起主沙箱运行 sandbox-pipeline
+const SandboxCountMode SandboxCountMode_Dual = "dual"
+// Mac VM + orchestrator sandbox
+const SandboxCountMode SandboxCountMode_MacVMPlusSandbox = "mac_vm_plus_sandbox"
+// orchestrator + SSH/Runner sandbox + Mac VM Remote-SSH IDE
+const SandboxCountMode SandboxCountMode_MacVMPlusSSH = "mac_vm_plus_ssh"
+// 远程 FaaS 对象专用：一个沙箱里跑 Runner + Orchestrator 两个进程，走 loopback 互联。
+// 能省掉第二个沙箱是因为远程对象跑在 ByteFaaS 上，沙箱里没有 agent 进程。
+// ⚠️ 只对远程 FaaS 对象成立，配给本地 CLI/GUI 对象会被 runtime fail-closed 拒绝。
+const SandboxCountMode SandboxCountMode_Shared = "shared"
+// ARM Mac VM + orchestrator sandbox
+const SandboxCountMode SandboxCountMode_ArmMacVMPlusSandbox = "arm_mac_vm_plus_sandbox"
+// Windows 配置预留，尚不支持执行
+const SandboxCountMode SandboxCountMode_WindowsPlusSandbox = "windows_plus_sandbox"
 
 // 环境变量键值对
 struct SandboxEnvVar {
@@ -327,7 +341,7 @@ struct SandboxAgent {
     // 控制 item-complete MQ 是否发送（与 TCC 空间白名单 AND）
     9: optional bool enable_analysis
 
-    // 单/双沙箱模式；空值按 Single 处理
+    // 沙箱资源拓扑；空值按 Single 处理
     10: optional SandboxCountMode sandbox_count_mode
 
     // 自定义输出字段 schema，创建评测对象时从 application.custom_field_schemas 反查固化。

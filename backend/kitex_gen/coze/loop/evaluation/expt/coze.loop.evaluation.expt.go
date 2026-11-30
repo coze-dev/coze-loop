@@ -27,14 +27,16 @@ const (
 type UpsertExptTurnResultFilterType = string
 
 type CreateExperimentRequest struct {
-	WorkspaceID         int64   `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
-	EvalSetVersionID    *int64  `thrift:"eval_set_version_id,2,optional" frugal:"2,optional,i64" json:"eval_set_version_id" form:"eval_set_version_id" `
-	TargetVersionID     *int64  `thrift:"target_version_id,3,optional" frugal:"3,optional,i64" json:"target_version_id" form:"target_version_id" `
-	EvaluatorVersionIds []int64 `thrift:"evaluator_version_ids,4,optional" frugal:"4,optional,list<i64>" json:"evaluator_version_ids" form:"evaluator_version_ids" `
-	Name                *string `thrift:"name,5,optional" frugal:"5,optional,string" form:"name" json:"name,omitempty"`
-	Desc                *string `thrift:"desc,6,optional" frugal:"6,optional,string" form:"desc" json:"desc,omitempty"`
-	EvalSetID           *int64  `thrift:"eval_set_id,7,optional" frugal:"7,optional,i64" json:"eval_set_id" form:"eval_set_id" `
-	TargetID            *int64  `thrift:"target_id,8,optional" frugal:"8,optional,i64" json:"target_id" form:"target_id" `
+	// 数据集验证配置，保存到 experiment.eval_conf，不依赖应用名称。
+	VerificationConfig  *expt.VerificationConfig `thrift:"verification_config,52,optional" frugal:"52,optional,expt.VerificationConfig" form:"verification_config" json:"verification_config,omitempty"`
+	WorkspaceID         int64                    `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
+	EvalSetVersionID    *int64                   `thrift:"eval_set_version_id,2,optional" frugal:"2,optional,i64" json:"eval_set_version_id" form:"eval_set_version_id" `
+	TargetVersionID     *int64                   `thrift:"target_version_id,3,optional" frugal:"3,optional,i64" json:"target_version_id" form:"target_version_id" `
+	EvaluatorVersionIds []int64                  `thrift:"evaluator_version_ids,4,optional" frugal:"4,optional,list<i64>" json:"evaluator_version_ids" form:"evaluator_version_ids" `
+	Name                *string                  `thrift:"name,5,optional" frugal:"5,optional,string" form:"name" json:"name,omitempty"`
+	Desc                *string                  `thrift:"desc,6,optional" frugal:"6,optional,string" form:"desc" json:"desc,omitempty"`
+	EvalSetID           *int64                   `thrift:"eval_set_id,7,optional" frugal:"7,optional,i64" json:"eval_set_id" form:"eval_set_id" `
+	TargetID            *int64                   `thrift:"target_id,8,optional" frugal:"8,optional,i64" json:"target_id" form:"target_id" `
 	// 实验模板可见性，默认为空，可见
 	Visibility            *expt.Visibility                   `thrift:"visibility,9,optional" frugal:"9,optional,string" form:"visibility" json:"visibility,omitempty"`
 	TargetFieldMapping    *expt.TargetFieldMapping           `thrift:"target_field_mapping,20,optional" frugal:"20,optional,expt.TargetFieldMapping" form:"target_field_mapping" json:"target_field_mapping,omitempty"`
@@ -86,8 +88,10 @@ type CreateExperimentRequest struct {
 	// 通知配置
 	NotificationConf *expt.ExptNotificationConf `thrift:"notification_conf,110,optional" frugal:"110,optional,expt.ExptNotificationConf" form:"notification_conf" json:"notification_conf,omitempty"`
 	Ext              map[string]string          `thrift:"ext,100,optional" frugal:"100,optional,map<string:string>" form:"ext" json:"ext,omitempty"`
-	Session          *common.Session            `thrift:"session,200,optional" frugal:"200,optional,common.Session" form:"session" json:"session,omitempty" query:"session"`
-	Base             *base.Base                 `thrift:"Base,255,optional" frugal:"255,optional,base.Base" form:"Base" json:"Base,omitempty" query:"Base"`
+	// 沙箱运行环境变量：key 明文，value 由商业层加密落库；开源仓只做存储搬运
+	RunnerEnvs map[string]string `thrift:"runner_envs,101,optional" frugal:"101,optional,map<string:string>" form:"runner_envs" json:"runner_envs,omitempty"`
+	Session    *common.Session   `thrift:"session,200,optional" frugal:"200,optional,common.Session" form:"session" json:"session,omitempty" query:"session"`
+	Base       *base.Base        `thrift:"Base,255,optional" frugal:"255,optional,base.Base" form:"Base" json:"Base,omitempty" query:"Base"`
 }
 
 func NewCreateExperimentRequest() *CreateExperimentRequest {
@@ -95,6 +99,18 @@ func NewCreateExperimentRequest() *CreateExperimentRequest {
 }
 
 func (p *CreateExperimentRequest) InitDefault() {
+}
+
+var CreateExperimentRequest_VerificationConfig_DEFAULT *expt.VerificationConfig
+
+func (p *CreateExperimentRequest) GetVerificationConfig() (v *expt.VerificationConfig) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetVerificationConfig() {
+		return CreateExperimentRequest_VerificationConfig_DEFAULT
+	}
+	return p.VerificationConfig
 }
 
 func (p *CreateExperimentRequest) GetWorkspaceID() (v int64) {
@@ -560,6 +576,18 @@ func (p *CreateExperimentRequest) GetExt() (v map[string]string) {
 	return p.Ext
 }
 
+var CreateExperimentRequest_RunnerEnvs_DEFAULT map[string]string
+
+func (p *CreateExperimentRequest) GetRunnerEnvs() (v map[string]string) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetRunnerEnvs() {
+		return CreateExperimentRequest_RunnerEnvs_DEFAULT
+	}
+	return p.RunnerEnvs
+}
+
 var CreateExperimentRequest_Session_DEFAULT *common.Session
 
 func (p *CreateExperimentRequest) GetSession() (v *common.Session) {
@@ -582,6 +610,9 @@ func (p *CreateExperimentRequest) GetBase() (v *base.Base) {
 		return CreateExperimentRequest_Base_DEFAULT
 	}
 	return p.Base
+}
+func (p *CreateExperimentRequest) SetVerificationConfig(val *expt.VerificationConfig) {
+	p.VerificationConfig = val
 }
 func (p *CreateExperimentRequest) SetWorkspaceID(val int64) {
 	p.WorkspaceID = val
@@ -700,6 +731,9 @@ func (p *CreateExperimentRequest) SetNotificationConf(val *expt.ExptNotification
 func (p *CreateExperimentRequest) SetExt(val map[string]string) {
 	p.Ext = val
 }
+func (p *CreateExperimentRequest) SetRunnerEnvs(val map[string]string) {
+	p.RunnerEnvs = val
+}
 func (p *CreateExperimentRequest) SetSession(val *common.Session) {
 	p.Session = val
 }
@@ -708,6 +742,7 @@ func (p *CreateExperimentRequest) SetBase(val *base.Base) {
 }
 
 var fieldIDToName_CreateExperimentRequest = map[int16]string{
+	52:  "verification_config",
 	1:   "workspace_id",
 	2:   "eval_set_version_id",
 	3:   "target_version_id",
@@ -747,8 +782,13 @@ var fieldIDToName_CreateExperimentRequest = map[int16]string{
 	94:  "scheduler_mode",
 	110: "notification_conf",
 	100: "ext",
+	101: "runner_envs",
 	200: "session",
 	255: "Base",
+}
+
+func (p *CreateExperimentRequest) IsSetVerificationConfig() bool {
+	return p.VerificationConfig != nil
 }
 
 func (p *CreateExperimentRequest) IsSetEvalSetVersionID() bool {
@@ -903,6 +943,10 @@ func (p *CreateExperimentRequest) IsSetExt() bool {
 	return p.Ext != nil
 }
 
+func (p *CreateExperimentRequest) IsSetRunnerEnvs() bool {
+	return p.RunnerEnvs != nil
+}
+
 func (p *CreateExperimentRequest) IsSetSession() bool {
 	return p.Session != nil
 }
@@ -930,6 +974,14 @@ func (p *CreateExperimentRequest) Read(iprot thrift.TProtocol) (err error) {
 		}
 
 		switch fieldId {
+		case 52:
+			if fieldTypeId == thrift.STRUCT {
+				if err = p.ReadField52(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField1(iprot); err != nil {
@@ -1243,6 +1295,14 @@ func (p *CreateExperimentRequest) Read(iprot thrift.TProtocol) (err error) {
 			} else if err = iprot.Skip(fieldTypeId); err != nil {
 				goto SkipFieldError
 			}
+		case 101:
+			if fieldTypeId == thrift.MAP {
+				if err = p.ReadField101(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
 		case 200:
 			if fieldTypeId == thrift.STRUCT {
 				if err = p.ReadField200(iprot); err != nil {
@@ -1294,6 +1354,14 @@ RequiredFieldNotSetError:
 	return thrift.NewTProtocolExceptionWithType(thrift.INVALID_DATA, fmt.Errorf("required field %s is not set", fieldIDToName_CreateExperimentRequest[fieldId]))
 }
 
+func (p *CreateExperimentRequest) ReadField52(iprot thrift.TProtocol) error {
+	_field := expt.NewVerificationConfig()
+	if err := _field.Read(iprot); err != nil {
+		return err
+	}
+	p.VerificationConfig = _field
+	return nil
+}
 func (p *CreateExperimentRequest) ReadField1(iprot thrift.TProtocol) error {
 
 	var _field int64
@@ -1786,6 +1854,35 @@ func (p *CreateExperimentRequest) ReadField100(iprot thrift.TProtocol) error {
 	p.Ext = _field
 	return nil
 }
+func (p *CreateExperimentRequest) ReadField101(iprot thrift.TProtocol) error {
+	_, _, size, err := iprot.ReadMapBegin()
+	if err != nil {
+		return err
+	}
+	_field := make(map[string]string, size)
+	for i := 0; i < size; i++ {
+		var _key string
+		if v, err := iprot.ReadString(); err != nil {
+			return err
+		} else {
+			_key = v
+		}
+
+		var _val string
+		if v, err := iprot.ReadString(); err != nil {
+			return err
+		} else {
+			_val = v
+		}
+
+		_field[_key] = _val
+	}
+	if err := iprot.ReadMapEnd(); err != nil {
+		return err
+	}
+	p.RunnerEnvs = _field
+	return nil
+}
 func (p *CreateExperimentRequest) ReadField200(iprot thrift.TProtocol) error {
 	_field := common.NewSession()
 	if err := _field.Read(iprot); err != nil {
@@ -1809,6 +1906,10 @@ func (p *CreateExperimentRequest) Write(oprot thrift.TProtocol) (err error) {
 		goto WriteStructBeginError
 	}
 	if p != nil {
+		if err = p.writeField52(oprot); err != nil {
+			fieldId = 52
+			goto WriteFieldError
+		}
 		if err = p.writeField1(oprot); err != nil {
 			fieldId = 1
 			goto WriteFieldError
@@ -1965,6 +2066,10 @@ func (p *CreateExperimentRequest) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 100
 			goto WriteFieldError
 		}
+		if err = p.writeField101(oprot); err != nil {
+			fieldId = 101
+			goto WriteFieldError
+		}
 		if err = p.writeField200(oprot); err != nil {
 			fieldId = 200
 			goto WriteFieldError
@@ -1991,6 +2096,24 @@ WriteStructEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write struct end error: ", p), err)
 }
 
+func (p *CreateExperimentRequest) writeField52(oprot thrift.TProtocol) (err error) {
+	if p.IsSetVerificationConfig() {
+		if err = oprot.WriteFieldBegin("verification_config", thrift.STRUCT, 52); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := p.VerificationConfig.Write(oprot); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 52 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 52 end error: ", p), err)
+}
 func (p *CreateExperimentRequest) writeField1(oprot thrift.TProtocol) (err error) {
 	if err = oprot.WriteFieldBegin("workspace_id", thrift.I64, 1); err != nil {
 		goto WriteFieldBeginError
@@ -2745,6 +2868,35 @@ WriteFieldBeginError:
 WriteFieldEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 100 end error: ", p), err)
 }
+func (p *CreateExperimentRequest) writeField101(oprot thrift.TProtocol) (err error) {
+	if p.IsSetRunnerEnvs() {
+		if err = oprot.WriteFieldBegin("runner_envs", thrift.MAP, 101); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteMapBegin(thrift.STRING, thrift.STRING, len(p.RunnerEnvs)); err != nil {
+			return err
+		}
+		for k, v := range p.RunnerEnvs {
+			if err := oprot.WriteString(k); err != nil {
+				return err
+			}
+			if err := oprot.WriteString(v); err != nil {
+				return err
+			}
+		}
+		if err := oprot.WriteMapEnd(); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 101 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 101 end error: ", p), err)
+}
 func (p *CreateExperimentRequest) writeField200(oprot thrift.TProtocol) (err error) {
 	if p.IsSetSession() {
 		if err = oprot.WriteFieldBegin("session", thrift.STRUCT, 200); err != nil {
@@ -2794,6 +2946,9 @@ func (p *CreateExperimentRequest) DeepEqual(ano *CreateExperimentRequest) bool {
 	if p == ano {
 		return true
 	} else if p == nil || ano == nil {
+		return false
+	}
+	if !p.Field52DeepEqual(ano.VerificationConfig) {
 		return false
 	}
 	if !p.Field1DeepEqual(ano.WorkspaceID) {
@@ -2913,6 +3068,9 @@ func (p *CreateExperimentRequest) DeepEqual(ano *CreateExperimentRequest) bool {
 	if !p.Field100DeepEqual(ano.Ext) {
 		return false
 	}
+	if !p.Field101DeepEqual(ano.RunnerEnvs) {
+		return false
+	}
 	if !p.Field200DeepEqual(ano.Session) {
 		return false
 	}
@@ -2922,6 +3080,13 @@ func (p *CreateExperimentRequest) DeepEqual(ano *CreateExperimentRequest) bool {
 	return true
 }
 
+func (p *CreateExperimentRequest) Field52DeepEqual(src *expt.VerificationConfig) bool {
+
+	if !p.VerificationConfig.DeepEqual(src) {
+		return false
+	}
+	return true
+}
 func (p *CreateExperimentRequest) Field1DeepEqual(src int64) bool {
 
 	if p.WorkspaceID != src {
@@ -3351,6 +3516,19 @@ func (p *CreateExperimentRequest) Field100DeepEqual(src map[string]string) bool 
 	}
 	return true
 }
+func (p *CreateExperimentRequest) Field101DeepEqual(src map[string]string) bool {
+
+	if len(p.RunnerEnvs) != len(src) {
+		return false
+	}
+	for k, v := range p.RunnerEnvs {
+		_src := src[k]
+		if strings.Compare(v, _src) != 0 {
+			return false
+		}
+	}
+	return true
+}
 func (p *CreateExperimentRequest) Field200DeepEqual(src *common.Session) bool {
 
 	if !p.Session.DeepEqual(src) {
@@ -3607,14 +3785,15 @@ func (p *CreateExperimentResponse) Field255DeepEqual(src *base.BaseResp) bool {
 }
 
 type SubmitExperimentRequest struct {
-	WorkspaceID         int64   `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
-	EvalSetVersionID    *int64  `thrift:"eval_set_version_id,2,optional" frugal:"2,optional,i64" json:"eval_set_version_id" form:"eval_set_version_id" `
-	TargetVersionID     *int64  `thrift:"target_version_id,3,optional" frugal:"3,optional,i64" json:"target_version_id" form:"target_version_id" `
-	EvaluatorVersionIds []int64 `thrift:"evaluator_version_ids,4,optional" frugal:"4,optional,list<i64>" json:"evaluator_version_ids" form:"evaluator_version_ids" `
-	Name                *string `thrift:"name,5,optional" frugal:"5,optional,string" form:"name" json:"name,omitempty"`
-	Desc                *string `thrift:"desc,6,optional" frugal:"6,optional,string" form:"desc" json:"desc,omitempty"`
-	EvalSetID           *int64  `thrift:"eval_set_id,7,optional" frugal:"7,optional,i64" json:"eval_set_id" form:"eval_set_id" `
-	TargetID            *int64  `thrift:"target_id,8,optional" frugal:"8,optional,i64" json:"target_id" form:"target_id" `
+	VerificationConfig  *expt.VerificationConfig `thrift:"verification_config,52,optional" frugal:"52,optional,expt.VerificationConfig" form:"verification_config" json:"verification_config,omitempty"`
+	WorkspaceID         int64                    `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
+	EvalSetVersionID    *int64                   `thrift:"eval_set_version_id,2,optional" frugal:"2,optional,i64" json:"eval_set_version_id" form:"eval_set_version_id" `
+	TargetVersionID     *int64                   `thrift:"target_version_id,3,optional" frugal:"3,optional,i64" json:"target_version_id" form:"target_version_id" `
+	EvaluatorVersionIds []int64                  `thrift:"evaluator_version_ids,4,optional" frugal:"4,optional,list<i64>" json:"evaluator_version_ids" form:"evaluator_version_ids" `
+	Name                *string                  `thrift:"name,5,optional" frugal:"5,optional,string" form:"name" json:"name,omitempty"`
+	Desc                *string                  `thrift:"desc,6,optional" frugal:"6,optional,string" form:"desc" json:"desc,omitempty"`
+	EvalSetID           *int64                   `thrift:"eval_set_id,7,optional" frugal:"7,optional,i64" json:"eval_set_id" form:"eval_set_id" `
+	TargetID            *int64                   `thrift:"target_id,8,optional" frugal:"8,optional,i64" json:"target_id" form:"target_id" `
 	// 实验模板可见性，默认为空，可见
 	Visibility            *expt.Visibility                   `thrift:"visibility,9,optional" frugal:"9,optional,string" form:"visibility" json:"visibility,omitempty"`
 	TargetFieldMapping    *expt.TargetFieldMapping           `thrift:"target_field_mapping,20,optional" frugal:"20,optional,expt.TargetFieldMapping" form:"target_field_mapping" json:"target_field_mapping,omitempty"`
@@ -3657,6 +3836,8 @@ type SubmitExperimentRequest struct {
 	// 评测对象来源空间
 	TargetSharedOption *common.SharedResourceOption `thrift:"target_shared_option,81,optional" frugal:"81,optional,common.SharedResourceOption" form:"target_shared_option" json:"target_shared_option,omitempty"`
 	Ext                map[string]string            `thrift:"ext,100,optional" frugal:"100,optional,map<string:string>" form:"ext" json:"ext,omitempty"`
+	// 沙箱运行环境变量：key 明文，value 由商业层加密落库；开源仓只做存储搬运
+	RunnerEnvs map[string]string `thrift:"runner_envs,101,optional" frugal:"101,optional,map<string:string>" form:"runner_envs" json:"runner_envs,omitempty"`
 	// 实验分组 key 默认为实验 id；填写 ref_group_experiment_id 时复用该引用实验的 group key（归入同一分组）
 	// 引用分组实验 id：填写时校验其为当前空间内的实验 id
 	RefGroupExperimentID *int64 `thrift:"ref_group_experiment_id,91,optional" frugal:"91,optional,i64" json:"ref_group_experiment_id" form:"ref_group_experiment_id" `
@@ -3680,6 +3861,18 @@ func NewSubmitExperimentRequest() *SubmitExperimentRequest {
 }
 
 func (p *SubmitExperimentRequest) InitDefault() {
+}
+
+var SubmitExperimentRequest_VerificationConfig_DEFAULT *expt.VerificationConfig
+
+func (p *SubmitExperimentRequest) GetVerificationConfig() (v *expt.VerificationConfig) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetVerificationConfig() {
+		return SubmitExperimentRequest_VerificationConfig_DEFAULT
+	}
+	return p.VerificationConfig
 }
 
 func (p *SubmitExperimentRequest) GetWorkspaceID() (v int64) {
@@ -4109,6 +4302,18 @@ func (p *SubmitExperimentRequest) GetExt() (v map[string]string) {
 	return p.Ext
 }
 
+var SubmitExperimentRequest_RunnerEnvs_DEFAULT map[string]string
+
+func (p *SubmitExperimentRequest) GetRunnerEnvs() (v map[string]string) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetRunnerEnvs() {
+		return SubmitExperimentRequest_RunnerEnvs_DEFAULT
+	}
+	return p.RunnerEnvs
+}
+
 var SubmitExperimentRequest_RefGroupExperimentID_DEFAULT int64
 
 func (p *SubmitExperimentRequest) GetRefGroupExperimentID() (v int64) {
@@ -4191,6 +4396,9 @@ func (p *SubmitExperimentRequest) GetBase() (v *base.Base) {
 		return SubmitExperimentRequest_Base_DEFAULT
 	}
 	return p.Base
+}
+func (p *SubmitExperimentRequest) SetVerificationConfig(val *expt.VerificationConfig) {
+	p.VerificationConfig = val
 }
 func (p *SubmitExperimentRequest) SetWorkspaceID(val int64) {
 	p.WorkspaceID = val
@@ -4300,6 +4508,9 @@ func (p *SubmitExperimentRequest) SetTargetSharedOption(val *common.SharedResour
 func (p *SubmitExperimentRequest) SetExt(val map[string]string) {
 	p.Ext = val
 }
+func (p *SubmitExperimentRequest) SetRunnerEnvs(val map[string]string) {
+	p.RunnerEnvs = val
+}
 func (p *SubmitExperimentRequest) SetRefGroupExperimentID(val *int64) {
 	p.RefGroupExperimentID = val
 }
@@ -4323,6 +4534,7 @@ func (p *SubmitExperimentRequest) SetBase(val *base.Base) {
 }
 
 var fieldIDToName_SubmitExperimentRequest = map[int16]string{
+	52:  "verification_config",
 	1:   "workspace_id",
 	2:   "eval_set_version_id",
 	3:   "target_version_id",
@@ -4359,6 +4571,7 @@ var fieldIDToName_SubmitExperimentRequest = map[int16]string{
 	80:  "eval_set_shared_option",
 	81:  "target_shared_option",
 	100: "ext",
+	101: "runner_envs",
 	91:  "ref_group_experiment_id",
 	92:  "priority_level",
 	93:  "expected_quota_consumption",
@@ -4366,6 +4579,10 @@ var fieldIDToName_SubmitExperimentRequest = map[int16]string{
 	110: "notification_conf",
 	200: "session",
 	255: "Base",
+}
+
+func (p *SubmitExperimentRequest) IsSetVerificationConfig() bool {
+	return p.VerificationConfig != nil
 }
 
 func (p *SubmitExperimentRequest) IsSetEvalSetVersionID() bool {
@@ -4508,6 +4725,10 @@ func (p *SubmitExperimentRequest) IsSetExt() bool {
 	return p.Ext != nil
 }
 
+func (p *SubmitExperimentRequest) IsSetRunnerEnvs() bool {
+	return p.RunnerEnvs != nil
+}
+
 func (p *SubmitExperimentRequest) IsSetRefGroupExperimentID() bool {
 	return p.RefGroupExperimentID != nil
 }
@@ -4555,6 +4776,14 @@ func (p *SubmitExperimentRequest) Read(iprot thrift.TProtocol) (err error) {
 		}
 
 		switch fieldId {
+		case 52:
+			if fieldTypeId == thrift.STRUCT {
+				if err = p.ReadField52(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField1(iprot); err != nil {
@@ -4844,6 +5073,14 @@ func (p *SubmitExperimentRequest) Read(iprot thrift.TProtocol) (err error) {
 			} else if err = iprot.Skip(fieldTypeId); err != nil {
 				goto SkipFieldError
 			}
+		case 101:
+			if fieldTypeId == thrift.MAP {
+				if err = p.ReadField101(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
 		case 91:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField91(iprot); err != nil {
@@ -4935,6 +5172,14 @@ RequiredFieldNotSetError:
 	return thrift.NewTProtocolExceptionWithType(thrift.INVALID_DATA, fmt.Errorf("required field %s is not set", fieldIDToName_SubmitExperimentRequest[fieldId]))
 }
 
+func (p *SubmitExperimentRequest) ReadField52(iprot thrift.TProtocol) error {
+	_field := expt.NewVerificationConfig()
+	if err := _field.Read(iprot); err != nil {
+		return err
+	}
+	p.VerificationConfig = _field
+	return nil
+}
 func (p *SubmitExperimentRequest) ReadField1(iprot thrift.TProtocol) error {
 
 	var _field int64
@@ -5391,6 +5636,35 @@ func (p *SubmitExperimentRequest) ReadField100(iprot thrift.TProtocol) error {
 	p.Ext = _field
 	return nil
 }
+func (p *SubmitExperimentRequest) ReadField101(iprot thrift.TProtocol) error {
+	_, _, size, err := iprot.ReadMapBegin()
+	if err != nil {
+		return err
+	}
+	_field := make(map[string]string, size)
+	for i := 0; i < size; i++ {
+		var _key string
+		if v, err := iprot.ReadString(); err != nil {
+			return err
+		} else {
+			_key = v
+		}
+
+		var _val string
+		if v, err := iprot.ReadString(); err != nil {
+			return err
+		} else {
+			_val = v
+		}
+
+		_field[_key] = _val
+	}
+	if err := iprot.ReadMapEnd(); err != nil {
+		return err
+	}
+	p.RunnerEnvs = _field
+	return nil
+}
 func (p *SubmitExperimentRequest) ReadField91(iprot thrift.TProtocol) error {
 
 	var _field *int64
@@ -5463,6 +5737,10 @@ func (p *SubmitExperimentRequest) Write(oprot thrift.TProtocol) (err error) {
 		goto WriteStructBeginError
 	}
 	if p != nil {
+		if err = p.writeField52(oprot); err != nil {
+			fieldId = 52
+			goto WriteFieldError
+		}
 		if err = p.writeField1(oprot); err != nil {
 			fieldId = 1
 			goto WriteFieldError
@@ -5607,6 +5885,10 @@ func (p *SubmitExperimentRequest) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 100
 			goto WriteFieldError
 		}
+		if err = p.writeField101(oprot); err != nil {
+			fieldId = 101
+			goto WriteFieldError
+		}
 		if err = p.writeField91(oprot); err != nil {
 			fieldId = 91
 			goto WriteFieldError
@@ -5653,6 +5935,24 @@ WriteStructEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write struct end error: ", p), err)
 }
 
+func (p *SubmitExperimentRequest) writeField52(oprot thrift.TProtocol) (err error) {
+	if p.IsSetVerificationConfig() {
+		if err = oprot.WriteFieldBegin("verification_config", thrift.STRUCT, 52); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := p.VerificationConfig.Write(oprot); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 52 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 52 end error: ", p), err)
+}
 func (p *SubmitExperimentRequest) writeField1(oprot thrift.TProtocol) (err error) {
 	if err = oprot.WriteFieldBegin("workspace_id", thrift.I64, 1); err != nil {
 		goto WriteFieldBeginError
@@ -6350,6 +6650,35 @@ WriteFieldBeginError:
 WriteFieldEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 100 end error: ", p), err)
 }
+func (p *SubmitExperimentRequest) writeField101(oprot thrift.TProtocol) (err error) {
+	if p.IsSetRunnerEnvs() {
+		if err = oprot.WriteFieldBegin("runner_envs", thrift.MAP, 101); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteMapBegin(thrift.STRING, thrift.STRING, len(p.RunnerEnvs)); err != nil {
+			return err
+		}
+		for k, v := range p.RunnerEnvs {
+			if err := oprot.WriteString(k); err != nil {
+				return err
+			}
+			if err := oprot.WriteString(v); err != nil {
+				return err
+			}
+		}
+		if err := oprot.WriteMapEnd(); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 101 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 101 end error: ", p), err)
+}
 func (p *SubmitExperimentRequest) writeField91(oprot thrift.TProtocol) (err error) {
 	if p.IsSetRefGroupExperimentID() {
 		if err = oprot.WriteFieldBegin("ref_group_experiment_id", thrift.I64, 91); err != nil {
@@ -6491,6 +6820,9 @@ func (p *SubmitExperimentRequest) DeepEqual(ano *SubmitExperimentRequest) bool {
 	} else if p == nil || ano == nil {
 		return false
 	}
+	if !p.Field52DeepEqual(ano.VerificationConfig) {
+		return false
+	}
 	if !p.Field1DeepEqual(ano.WorkspaceID) {
 		return false
 	}
@@ -6599,6 +6931,9 @@ func (p *SubmitExperimentRequest) DeepEqual(ano *SubmitExperimentRequest) bool {
 	if !p.Field100DeepEqual(ano.Ext) {
 		return false
 	}
+	if !p.Field101DeepEqual(ano.RunnerEnvs) {
+		return false
+	}
 	if !p.Field91DeepEqual(ano.RefGroupExperimentID) {
 		return false
 	}
@@ -6623,6 +6958,13 @@ func (p *SubmitExperimentRequest) DeepEqual(ano *SubmitExperimentRequest) bool {
 	return true
 }
 
+func (p *SubmitExperimentRequest) Field52DeepEqual(src *expt.VerificationConfig) bool {
+
+	if !p.VerificationConfig.DeepEqual(src) {
+		return false
+	}
+	return true
+}
 func (p *SubmitExperimentRequest) Field1DeepEqual(src int64) bool {
 
 	if p.WorkspaceID != src {
@@ -7014,6 +7356,19 @@ func (p *SubmitExperimentRequest) Field100DeepEqual(src map[string]string) bool 
 		return false
 	}
 	for k, v := range p.Ext {
+		_src := src[k]
+		if strings.Compare(v, _src) != 0 {
+			return false
+		}
+	}
+	return true
+}
+func (p *SubmitExperimentRequest) Field101DeepEqual(src map[string]string) bool {
+
+	if len(p.RunnerEnvs) != len(src) {
+		return false
+	}
+	for k, v := range p.RunnerEnvs {
 		_src := src[k]
 		if strings.Compare(v, _src) != 0 {
 			return false
@@ -10610,6 +10965,7 @@ type UpdateExptRunConfRequest struct {
 	ItemConcurNum *int32 `thrift:"item_concur_num,3,optional" frugal:"3,optional,i32" form:"item_concur_num" json:"item_concur_num,omitempty"`
 	// 数据行 Item 最大重试次数：不传表示不修改；0 表示显式设为不重试；范围 [0, 10]
 	ItemRetryNum *int32 `thrift:"item_retry_num,4,optional" frugal:"4,optional,i32" form:"item_retry_num" json:"item_retry_num,omitempty"`
+	// 5/6 retired: run-mode limits are fixed at experiment creation. Do not reuse.
 	// 以下两个是中心调度特权参数，字段号与 CreateExperimentRequest 对齐（92/93），
 	// 便于两处对照。未获授权的调用方传了会被丢弃并打 WARN，不报错。
 	// 调度优先级：不传表示不修改。改完下一拍生效（调度器每拍从库重扫队列）。
@@ -13461,12 +13817,13 @@ func (p *RunExperimentResponse) Field255DeepEqual(src *base.BaseResp) bool {
 }
 
 type RetryExperimentRequest struct {
-	RetryMode   *expt.ExptRetryMode `thrift:"retry_mode,1,optional" frugal:"1,optional,ExptRetryMode" form:"retry_mode" json:"retry_mode,omitempty"`
-	WorkspaceID *int64              `thrift:"workspace_id,2,optional" frugal:"2,optional,i64" json:"workspace_id" form:"workspace_id" `
-	ExptID      *int64              `thrift:"expt_id,3,optional" frugal:"3,optional,i64" json:"expt_id" path:"expt_id" `
-	ItemIds     []int64             `thrift:"item_ids,4,optional" frugal:"4,optional,list<i64>" json:"item_ids" form:"item_ids" `
-	Ext         map[string]string   `thrift:"ext,100,optional" frugal:"100,optional,map<string:string>" form:"ext" json:"ext,omitempty"`
-	Base        *base.Base          `thrift:"Base,255,optional" frugal:"255,optional,base.Base" form:"Base" json:"Base,omitempty" query:"Base"`
+	RetryMode     *expt.ExptRetryMode `thrift:"retry_mode,1,optional" frugal:"1,optional,ExptRetryMode" form:"retry_mode" json:"retry_mode,omitempty"`
+	WorkspaceID   *int64              `thrift:"workspace_id,2,optional" frugal:"2,optional,i64" json:"workspace_id" form:"workspace_id" `
+	ExptID        *int64              `thrift:"expt_id,3,optional" frugal:"3,optional,i64" json:"expt_id" path:"expt_id" `
+	ItemIds       []int64             `thrift:"item_ids,4,optional" frugal:"4,optional,list<i64>" json:"item_ids" form:"item_ids" `
+	ExpectedRunID *int64              `thrift:"expected_run_id,5,optional" frugal:"5,optional,i64" json:"expected_run_id,omitempty" form:"expected_run_id" `
+	Ext           map[string]string   `thrift:"ext,100,optional" frugal:"100,optional,map<string:string>" form:"ext" json:"ext,omitempty"`
+	Base          *base.Base          `thrift:"Base,255,optional" frugal:"255,optional,base.Base" form:"Base" json:"Base,omitempty" query:"Base"`
 }
 
 func NewRetryExperimentRequest() *RetryExperimentRequest {
@@ -13524,6 +13881,18 @@ func (p *RetryExperimentRequest) GetItemIds() (v []int64) {
 	return p.ItemIds
 }
 
+var RetryExperimentRequest_ExpectedRunID_DEFAULT int64
+
+func (p *RetryExperimentRequest) GetExpectedRunID() (v int64) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetExpectedRunID() {
+		return RetryExperimentRequest_ExpectedRunID_DEFAULT
+	}
+	return *p.ExpectedRunID
+}
+
 var RetryExperimentRequest_Ext_DEFAULT map[string]string
 
 func (p *RetryExperimentRequest) GetExt() (v map[string]string) {
@@ -13559,6 +13928,9 @@ func (p *RetryExperimentRequest) SetExptID(val *int64) {
 func (p *RetryExperimentRequest) SetItemIds(val []int64) {
 	p.ItemIds = val
 }
+func (p *RetryExperimentRequest) SetExpectedRunID(val *int64) {
+	p.ExpectedRunID = val
+}
 func (p *RetryExperimentRequest) SetExt(val map[string]string) {
 	p.Ext = val
 }
@@ -13571,6 +13943,7 @@ var fieldIDToName_RetryExperimentRequest = map[int16]string{
 	2:   "workspace_id",
 	3:   "expt_id",
 	4:   "item_ids",
+	5:   "expected_run_id",
 	100: "ext",
 	255: "Base",
 }
@@ -13589,6 +13962,10 @@ func (p *RetryExperimentRequest) IsSetExptID() bool {
 
 func (p *RetryExperimentRequest) IsSetItemIds() bool {
 	return p.ItemIds != nil
+}
+
+func (p *RetryExperimentRequest) IsSetExpectedRunID() bool {
+	return p.ExpectedRunID != nil
 }
 
 func (p *RetryExperimentRequest) IsSetExt() bool {
@@ -13644,6 +14021,14 @@ func (p *RetryExperimentRequest) Read(iprot thrift.TProtocol) (err error) {
 		case 4:
 			if fieldTypeId == thrift.LIST {
 				if err = p.ReadField4(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 5:
+			if fieldTypeId == thrift.I64 {
+				if err = p.ReadField5(iprot); err != nil {
 					goto ReadFieldError
 				}
 			} else if err = iprot.Skip(fieldTypeId); err != nil {
@@ -13751,6 +14136,17 @@ func (p *RetryExperimentRequest) ReadField4(iprot thrift.TProtocol) error {
 	p.ItemIds = _field
 	return nil
 }
+func (p *RetryExperimentRequest) ReadField5(iprot thrift.TProtocol) error {
+
+	var _field *int64
+	if v, err := iprot.ReadI64(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.ExpectedRunID = _field
+	return nil
+}
 func (p *RetryExperimentRequest) ReadField100(iprot thrift.TProtocol) error {
 	_, _, size, err := iprot.ReadMapBegin()
 	if err != nil {
@@ -13809,6 +14205,10 @@ func (p *RetryExperimentRequest) Write(oprot thrift.TProtocol) (err error) {
 		}
 		if err = p.writeField4(oprot); err != nil {
 			fieldId = 4
+			goto WriteFieldError
+		}
+		if err = p.writeField5(oprot); err != nil {
+			fieldId = 5
 			goto WriteFieldError
 		}
 		if err = p.writeField100(oprot); err != nil {
@@ -13917,6 +14317,24 @@ WriteFieldBeginError:
 WriteFieldEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 4 end error: ", p), err)
 }
+func (p *RetryExperimentRequest) writeField5(oprot thrift.TProtocol) (err error) {
+	if p.IsSetExpectedRunID() {
+		if err = oprot.WriteFieldBegin("expected_run_id", thrift.I64, 5); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteI64(*p.ExpectedRunID); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 5 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 5 end error: ", p), err)
+}
 func (p *RetryExperimentRequest) writeField100(oprot thrift.TProtocol) (err error) {
 	if p.IsSetExt() {
 		if err = oprot.WriteFieldBegin("ext", thrift.MAP, 100); err != nil {
@@ -13991,6 +14409,9 @@ func (p *RetryExperimentRequest) DeepEqual(ano *RetryExperimentRequest) bool {
 	if !p.Field4DeepEqual(ano.ItemIds) {
 		return false
 	}
+	if !p.Field5DeepEqual(ano.ExpectedRunID) {
+		return false
+	}
 	if !p.Field100DeepEqual(ano.Ext) {
 		return false
 	}
@@ -14049,6 +14470,18 @@ func (p *RetryExperimentRequest) Field4DeepEqual(src []int64) bool {
 	}
 	return true
 }
+func (p *RetryExperimentRequest) Field5DeepEqual(src *int64) bool {
+
+	if p.ExpectedRunID == src {
+		return true
+	} else if p.ExpectedRunID == nil || src == nil {
+		return false
+	}
+	if *p.ExpectedRunID != *src {
+		return false
+	}
+	return true
+}
 func (p *RetryExperimentRequest) Field100DeepEqual(src map[string]string) bool {
 
 	if len(p.Ext) != len(src) {
@@ -14070,9 +14503,270 @@ func (p *RetryExperimentRequest) Field255DeepEqual(src *base.Base) bool {
 	return true
 }
 
+type RetryRejectedItem struct {
+	ItemID *int64  `thrift:"item_id,1,optional" frugal:"1,optional,i64" json:"item_id,omitempty" form:"item_id" query:"item_id"`
+	Reason *string `thrift:"reason,2,optional" frugal:"2,optional,string" form:"reason" json:"reason,omitempty" query:"reason"`
+}
+
+func NewRetryRejectedItem() *RetryRejectedItem {
+	return &RetryRejectedItem{}
+}
+
+func (p *RetryRejectedItem) InitDefault() {
+}
+
+var RetryRejectedItem_ItemID_DEFAULT int64
+
+func (p *RetryRejectedItem) GetItemID() (v int64) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetItemID() {
+		return RetryRejectedItem_ItemID_DEFAULT
+	}
+	return *p.ItemID
+}
+
+var RetryRejectedItem_Reason_DEFAULT string
+
+func (p *RetryRejectedItem) GetReason() (v string) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetReason() {
+		return RetryRejectedItem_Reason_DEFAULT
+	}
+	return *p.Reason
+}
+func (p *RetryRejectedItem) SetItemID(val *int64) {
+	p.ItemID = val
+}
+func (p *RetryRejectedItem) SetReason(val *string) {
+	p.Reason = val
+}
+
+var fieldIDToName_RetryRejectedItem = map[int16]string{
+	1: "item_id",
+	2: "reason",
+}
+
+func (p *RetryRejectedItem) IsSetItemID() bool {
+	return p.ItemID != nil
+}
+
+func (p *RetryRejectedItem) IsSetReason() bool {
+	return p.Reason != nil
+}
+
+func (p *RetryRejectedItem) Read(iprot thrift.TProtocol) (err error) {
+	var fieldTypeId thrift.TType
+	var fieldId int16
+
+	if _, err = iprot.ReadStructBegin(); err != nil {
+		goto ReadStructBeginError
+	}
+
+	for {
+		_, fieldTypeId, fieldId, err = iprot.ReadFieldBegin()
+		if err != nil {
+			goto ReadFieldBeginError
+		}
+		if fieldTypeId == thrift.STOP {
+			break
+		}
+
+		switch fieldId {
+		case 1:
+			if fieldTypeId == thrift.I64 {
+				if err = p.ReadField1(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 2:
+			if fieldTypeId == thrift.STRING {
+				if err = p.ReadField2(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		default:
+			if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		}
+		if err = iprot.ReadFieldEnd(); err != nil {
+			goto ReadFieldEndError
+		}
+	}
+	if err = iprot.ReadStructEnd(); err != nil {
+		goto ReadStructEndError
+	}
+
+	return nil
+ReadStructBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T read struct begin error: ", p), err)
+ReadFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T read field %d begin error: ", p, fieldId), err)
+ReadFieldError:
+	return thrift.PrependError(fmt.Sprintf("%T read field %d '%s' error: ", p, fieldId, fieldIDToName_RetryRejectedItem[fieldId]), err)
+SkipFieldError:
+	return thrift.PrependError(fmt.Sprintf("%T field %d skip type %d error: ", p, fieldId, fieldTypeId), err)
+
+ReadFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T read field end error", p), err)
+ReadStructEndError:
+	return thrift.PrependError(fmt.Sprintf("%T read struct end error: ", p), err)
+}
+
+func (p *RetryRejectedItem) ReadField1(iprot thrift.TProtocol) error {
+
+	var _field *int64
+	if v, err := iprot.ReadI64(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.ItemID = _field
+	return nil
+}
+func (p *RetryRejectedItem) ReadField2(iprot thrift.TProtocol) error {
+
+	var _field *string
+	if v, err := iprot.ReadString(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.Reason = _field
+	return nil
+}
+
+func (p *RetryRejectedItem) Write(oprot thrift.TProtocol) (err error) {
+	var fieldId int16
+	if err = oprot.WriteStructBegin("RetryRejectedItem"); err != nil {
+		goto WriteStructBeginError
+	}
+	if p != nil {
+		if err = p.writeField1(oprot); err != nil {
+			fieldId = 1
+			goto WriteFieldError
+		}
+		if err = p.writeField2(oprot); err != nil {
+			fieldId = 2
+			goto WriteFieldError
+		}
+	}
+	if err = oprot.WriteFieldStop(); err != nil {
+		goto WriteFieldStopError
+	}
+	if err = oprot.WriteStructEnd(); err != nil {
+		goto WriteStructEndError
+	}
+	return nil
+WriteStructBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write struct begin error: ", p), err)
+WriteFieldError:
+	return thrift.PrependError(fmt.Sprintf("%T write field %d error: ", p, fieldId), err)
+WriteFieldStopError:
+	return thrift.PrependError(fmt.Sprintf("%T write field stop error: ", p), err)
+WriteStructEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write struct end error: ", p), err)
+}
+
+func (p *RetryRejectedItem) writeField1(oprot thrift.TProtocol) (err error) {
+	if p.IsSetItemID() {
+		if err = oprot.WriteFieldBegin("item_id", thrift.I64, 1); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteI64(*p.ItemID); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 1 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 1 end error: ", p), err)
+}
+func (p *RetryRejectedItem) writeField2(oprot thrift.TProtocol) (err error) {
+	if p.IsSetReason() {
+		if err = oprot.WriteFieldBegin("reason", thrift.STRING, 2); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteString(*p.Reason); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 2 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 2 end error: ", p), err)
+}
+
+func (p *RetryRejectedItem) String() string {
+	if p == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("RetryRejectedItem(%+v)", *p)
+
+}
+
+func (p *RetryRejectedItem) DeepEqual(ano *RetryRejectedItem) bool {
+	if p == ano {
+		return true
+	} else if p == nil || ano == nil {
+		return false
+	}
+	if !p.Field1DeepEqual(ano.ItemID) {
+		return false
+	}
+	if !p.Field2DeepEqual(ano.Reason) {
+		return false
+	}
+	return true
+}
+
+func (p *RetryRejectedItem) Field1DeepEqual(src *int64) bool {
+
+	if p.ItemID == src {
+		return true
+	} else if p.ItemID == nil || src == nil {
+		return false
+	}
+	if *p.ItemID != *src {
+		return false
+	}
+	return true
+}
+func (p *RetryRejectedItem) Field2DeepEqual(src *string) bool {
+
+	if p.Reason == src {
+		return true
+	} else if p.Reason == nil || src == nil {
+		return false
+	}
+	if strings.Compare(*p.Reason, *src) != 0 {
+		return false
+	}
+	return true
+}
+
 type RetryExperimentResponse struct {
-	RunID    *int64         `thrift:"run_id,1,optional" frugal:"1,optional,i64" json:"run_id" form:"run_id" `
-	BaseResp *base.BaseResp `thrift:"BaseResp,255" frugal:"255,default,base.BaseResp" form:"BaseResp" json:"BaseResp" query:"BaseResp"`
+	RunID         *int64               `thrift:"run_id,1,optional" frugal:"1,optional,i64" json:"run_id" form:"run_id" `
+	AcceptedCount *int32               `thrift:"accepted_count,3,optional" frugal:"3,optional,i32" form:"accepted_count" json:"accepted_count,omitempty" query:"accepted_count"`
+	RejectedItems []*RetryRejectedItem `thrift:"rejected_items,4,optional" frugal:"4,optional,list<RetryRejectedItem>" form:"rejected_items" json:"rejected_items,omitempty" query:"rejected_items"`
+	SnapshotAtMs  *int64               `thrift:"snapshot_at_ms,5,optional" frugal:"5,optional,i64" json:"snapshot_at_ms,omitempty" form:"snapshot_at_ms" query:"snapshot_at_ms"`
+	BaseResp      *base.BaseResp       `thrift:"BaseResp,255" frugal:"255,default,base.BaseResp" form:"BaseResp" json:"BaseResp" query:"BaseResp"`
 }
 
 func NewRetryExperimentResponse() *RetryExperimentResponse {
@@ -14094,6 +14788,42 @@ func (p *RetryExperimentResponse) GetRunID() (v int64) {
 	return *p.RunID
 }
 
+var RetryExperimentResponse_AcceptedCount_DEFAULT int32
+
+func (p *RetryExperimentResponse) GetAcceptedCount() (v int32) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetAcceptedCount() {
+		return RetryExperimentResponse_AcceptedCount_DEFAULT
+	}
+	return *p.AcceptedCount
+}
+
+var RetryExperimentResponse_RejectedItems_DEFAULT []*RetryRejectedItem
+
+func (p *RetryExperimentResponse) GetRejectedItems() (v []*RetryRejectedItem) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetRejectedItems() {
+		return RetryExperimentResponse_RejectedItems_DEFAULT
+	}
+	return p.RejectedItems
+}
+
+var RetryExperimentResponse_SnapshotAtMs_DEFAULT int64
+
+func (p *RetryExperimentResponse) GetSnapshotAtMs() (v int64) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetSnapshotAtMs() {
+		return RetryExperimentResponse_SnapshotAtMs_DEFAULT
+	}
+	return *p.SnapshotAtMs
+}
+
 var RetryExperimentResponse_BaseResp_DEFAULT *base.BaseResp
 
 func (p *RetryExperimentResponse) GetBaseResp() (v *base.BaseResp) {
@@ -14108,17 +14838,41 @@ func (p *RetryExperimentResponse) GetBaseResp() (v *base.BaseResp) {
 func (p *RetryExperimentResponse) SetRunID(val *int64) {
 	p.RunID = val
 }
+func (p *RetryExperimentResponse) SetAcceptedCount(val *int32) {
+	p.AcceptedCount = val
+}
+func (p *RetryExperimentResponse) SetRejectedItems(val []*RetryRejectedItem) {
+	p.RejectedItems = val
+}
+func (p *RetryExperimentResponse) SetSnapshotAtMs(val *int64) {
+	p.SnapshotAtMs = val
+}
 func (p *RetryExperimentResponse) SetBaseResp(val *base.BaseResp) {
 	p.BaseResp = val
 }
 
 var fieldIDToName_RetryExperimentResponse = map[int16]string{
 	1:   "run_id",
+	3:   "accepted_count",
+	4:   "rejected_items",
+	5:   "snapshot_at_ms",
 	255: "BaseResp",
 }
 
 func (p *RetryExperimentResponse) IsSetRunID() bool {
 	return p.RunID != nil
+}
+
+func (p *RetryExperimentResponse) IsSetAcceptedCount() bool {
+	return p.AcceptedCount != nil
+}
+
+func (p *RetryExperimentResponse) IsSetRejectedItems() bool {
+	return p.RejectedItems != nil
+}
+
+func (p *RetryExperimentResponse) IsSetSnapshotAtMs() bool {
+	return p.SnapshotAtMs != nil
 }
 
 func (p *RetryExperimentResponse) IsSetBaseResp() bool {
@@ -14146,6 +14900,30 @@ func (p *RetryExperimentResponse) Read(iprot thrift.TProtocol) (err error) {
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField1(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 3:
+			if fieldTypeId == thrift.I32 {
+				if err = p.ReadField3(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 4:
+			if fieldTypeId == thrift.LIST {
+				if err = p.ReadField4(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
+		case 5:
+			if fieldTypeId == thrift.I64 {
+				if err = p.ReadField5(iprot); err != nil {
 					goto ReadFieldError
 				}
 			} else if err = iprot.Skip(fieldTypeId); err != nil {
@@ -14199,6 +14977,51 @@ func (p *RetryExperimentResponse) ReadField1(iprot thrift.TProtocol) error {
 	p.RunID = _field
 	return nil
 }
+func (p *RetryExperimentResponse) ReadField3(iprot thrift.TProtocol) error {
+
+	var _field *int32
+	if v, err := iprot.ReadI32(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.AcceptedCount = _field
+	return nil
+}
+func (p *RetryExperimentResponse) ReadField4(iprot thrift.TProtocol) error {
+	_, size, err := iprot.ReadListBegin()
+	if err != nil {
+		return err
+	}
+	_field := make([]*RetryRejectedItem, 0, size)
+	values := make([]RetryRejectedItem, size)
+	for i := 0; i < size; i++ {
+		_elem := &values[i]
+		_elem.InitDefault()
+
+		if err := _elem.Read(iprot); err != nil {
+			return err
+		}
+
+		_field = append(_field, _elem)
+	}
+	if err := iprot.ReadListEnd(); err != nil {
+		return err
+	}
+	p.RejectedItems = _field
+	return nil
+}
+func (p *RetryExperimentResponse) ReadField5(iprot thrift.TProtocol) error {
+
+	var _field *int64
+	if v, err := iprot.ReadI64(); err != nil {
+		return err
+	} else {
+		_field = &v
+	}
+	p.SnapshotAtMs = _field
+	return nil
+}
 func (p *RetryExperimentResponse) ReadField255(iprot thrift.TProtocol) error {
 	_field := base.NewBaseResp()
 	if err := _field.Read(iprot); err != nil {
@@ -14216,6 +15039,18 @@ func (p *RetryExperimentResponse) Write(oprot thrift.TProtocol) (err error) {
 	if p != nil {
 		if err = p.writeField1(oprot); err != nil {
 			fieldId = 1
+			goto WriteFieldError
+		}
+		if err = p.writeField3(oprot); err != nil {
+			fieldId = 3
+			goto WriteFieldError
+		}
+		if err = p.writeField4(oprot); err != nil {
+			fieldId = 4
+			goto WriteFieldError
+		}
+		if err = p.writeField5(oprot); err != nil {
+			fieldId = 5
 			goto WriteFieldError
 		}
 		if err = p.writeField255(oprot); err != nil {
@@ -14258,6 +15093,68 @@ WriteFieldBeginError:
 WriteFieldEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write field 1 end error: ", p), err)
 }
+func (p *RetryExperimentResponse) writeField3(oprot thrift.TProtocol) (err error) {
+	if p.IsSetAcceptedCount() {
+		if err = oprot.WriteFieldBegin("accepted_count", thrift.I32, 3); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteI32(*p.AcceptedCount); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 3 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 3 end error: ", p), err)
+}
+func (p *RetryExperimentResponse) writeField4(oprot thrift.TProtocol) (err error) {
+	if p.IsSetRejectedItems() {
+		if err = oprot.WriteFieldBegin("rejected_items", thrift.LIST, 4); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteListBegin(thrift.STRUCT, len(p.RejectedItems)); err != nil {
+			return err
+		}
+		for _, v := range p.RejectedItems {
+			if err := v.Write(oprot); err != nil {
+				return err
+			}
+		}
+		if err := oprot.WriteListEnd(); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 4 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 4 end error: ", p), err)
+}
+func (p *RetryExperimentResponse) writeField5(oprot thrift.TProtocol) (err error) {
+	if p.IsSetSnapshotAtMs() {
+		if err = oprot.WriteFieldBegin("snapshot_at_ms", thrift.I64, 5); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := oprot.WriteI64(*p.SnapshotAtMs); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 5 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 5 end error: ", p), err)
+}
 func (p *RetryExperimentResponse) writeField255(oprot thrift.TProtocol) (err error) {
 	if err = oprot.WriteFieldBegin("BaseResp", thrift.STRUCT, 255); err != nil {
 		goto WriteFieldBeginError
@@ -14292,6 +15189,15 @@ func (p *RetryExperimentResponse) DeepEqual(ano *RetryExperimentResponse) bool {
 	if !p.Field1DeepEqual(ano.RunID) {
 		return false
 	}
+	if !p.Field3DeepEqual(ano.AcceptedCount) {
+		return false
+	}
+	if !p.Field4DeepEqual(ano.RejectedItems) {
+		return false
+	}
+	if !p.Field5DeepEqual(ano.SnapshotAtMs) {
+		return false
+	}
 	if !p.Field255DeepEqual(ano.BaseResp) {
 		return false
 	}
@@ -14306,6 +15212,43 @@ func (p *RetryExperimentResponse) Field1DeepEqual(src *int64) bool {
 		return false
 	}
 	if *p.RunID != *src {
+		return false
+	}
+	return true
+}
+func (p *RetryExperimentResponse) Field3DeepEqual(src *int32) bool {
+
+	if p.AcceptedCount == src {
+		return true
+	} else if p.AcceptedCount == nil || src == nil {
+		return false
+	}
+	if *p.AcceptedCount != *src {
+		return false
+	}
+	return true
+}
+func (p *RetryExperimentResponse) Field4DeepEqual(src []*RetryRejectedItem) bool {
+
+	if len(p.RejectedItems) != len(src) {
+		return false
+	}
+	for i, v := range p.RejectedItems {
+		_src := src[i]
+		if !v.DeepEqual(_src) {
+			return false
+		}
+	}
+	return true
+}
+func (p *RetryExperimentResponse) Field5DeepEqual(src *int64) bool {
+
+	if p.SnapshotAtMs == src {
+		return true
+	} else if p.SnapshotAtMs == nil || src == nil {
+		return false
+	}
+	if *p.SnapshotAtMs != *src {
 		return false
 	}
 	return true
@@ -26720,7 +27663,8 @@ func (p *ListExperimentStatsResponse) Field255DeepEqual(src *base.BaseResp) bool
 // 实验模板相关接口
 // =========================
 type CreateExperimentTemplateRequest struct {
-	WorkspaceID int64 `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
+	VerificationConfig *expt.VerificationConfig `thrift:"verification_config,25,optional" frugal:"25,optional,expt.VerificationConfig" form:"verification_config" json:"verification_config,omitempty"`
+	WorkspaceID        int64                    `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
 	// 模板结构，与 ExptTemplate 保持一致
 	Meta               *expt.ExptTemplateMeta `thrift:"meta,10,optional" frugal:"10,optional,expt.ExptTemplateMeta" form:"meta" json:"meta,omitempty"`
 	TripleConfig       *expt.ExptTuple        `thrift:"triple_config,11,optional" frugal:"11,optional,expt.ExptTuple" form:"triple_config" json:"triple_config,omitempty"`
@@ -26746,6 +27690,18 @@ func NewCreateExperimentTemplateRequest() *CreateExperimentTemplateRequest {
 }
 
 func (p *CreateExperimentTemplateRequest) InitDefault() {
+}
+
+var CreateExperimentTemplateRequest_VerificationConfig_DEFAULT *expt.VerificationConfig
+
+func (p *CreateExperimentTemplateRequest) GetVerificationConfig() (v *expt.VerificationConfig) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetVerificationConfig() {
+		return CreateExperimentTemplateRequest_VerificationConfig_DEFAULT
+	}
+	return p.VerificationConfig
 }
 
 func (p *CreateExperimentTemplateRequest) GetWorkspaceID() (v int64) {
@@ -26898,6 +27854,9 @@ func (p *CreateExperimentTemplateRequest) GetBase() (v *base.Base) {
 	}
 	return p.Base
 }
+func (p *CreateExperimentTemplateRequest) SetVerificationConfig(val *expt.VerificationConfig) {
+	p.VerificationConfig = val
+}
 func (p *CreateExperimentTemplateRequest) SetWorkspaceID(val int64) {
 	p.WorkspaceID = val
 }
@@ -26939,6 +27898,7 @@ func (p *CreateExperimentTemplateRequest) SetBase(val *base.Base) {
 }
 
 var fieldIDToName_CreateExperimentTemplateRequest = map[int16]string{
+	25:  "verification_config",
 	1:   "workspace_id",
 	10:  "meta",
 	11:  "triple_config",
@@ -26952,6 +27912,10 @@ var fieldIDToName_CreateExperimentTemplateRequest = map[int16]string{
 	40:  "notification_conf",
 	200: "session",
 	255: "Base",
+}
+
+func (p *CreateExperimentTemplateRequest) IsSetVerificationConfig() bool {
+	return p.VerificationConfig != nil
 }
 
 func (p *CreateExperimentTemplateRequest) IsSetMeta() bool {
@@ -27021,6 +27985,14 @@ func (p *CreateExperimentTemplateRequest) Read(iprot thrift.TProtocol) (err erro
 		}
 
 		switch fieldId {
+		case 25:
+			if fieldTypeId == thrift.STRUCT {
+				if err = p.ReadField25(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField1(iprot); err != nil {
@@ -27161,6 +28133,14 @@ RequiredFieldNotSetError:
 	return thrift.NewTProtocolExceptionWithType(thrift.INVALID_DATA, fmt.Errorf("required field %s is not set", fieldIDToName_CreateExperimentTemplateRequest[fieldId]))
 }
 
+func (p *CreateExperimentTemplateRequest) ReadField25(iprot thrift.TProtocol) error {
+	_field := expt.NewVerificationConfig()
+	if err := _field.Read(iprot); err != nil {
+		return err
+	}
+	p.VerificationConfig = _field
+	return nil
+}
 func (p *CreateExperimentTemplateRequest) ReadField1(iprot thrift.TProtocol) error {
 
 	var _field int64
@@ -27284,6 +28264,10 @@ func (p *CreateExperimentTemplateRequest) Write(oprot thrift.TProtocol) (err err
 		goto WriteStructBeginError
 	}
 	if p != nil {
+		if err = p.writeField25(oprot); err != nil {
+			fieldId = 25
+			goto WriteFieldError
+		}
 		if err = p.writeField1(oprot); err != nil {
 			fieldId = 1
 			goto WriteFieldError
@@ -27354,6 +28338,24 @@ WriteStructEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write struct end error: ", p), err)
 }
 
+func (p *CreateExperimentTemplateRequest) writeField25(oprot thrift.TProtocol) (err error) {
+	if p.IsSetVerificationConfig() {
+		if err = oprot.WriteFieldBegin("verification_config", thrift.STRUCT, 25); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := p.VerificationConfig.Write(oprot); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 25 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 25 end error: ", p), err)
+}
 func (p *CreateExperimentTemplateRequest) writeField1(oprot thrift.TProtocol) (err error) {
 	if err = oprot.WriteFieldBegin("workspace_id", thrift.I64, 1); err != nil {
 		goto WriteFieldBeginError
@@ -27601,6 +28603,9 @@ func (p *CreateExperimentTemplateRequest) DeepEqual(ano *CreateExperimentTemplat
 	} else if p == nil || ano == nil {
 		return false
 	}
+	if !p.Field25DeepEqual(ano.VerificationConfig) {
+		return false
+	}
 	if !p.Field1DeepEqual(ano.WorkspaceID) {
 		return false
 	}
@@ -27643,6 +28648,13 @@ func (p *CreateExperimentTemplateRequest) DeepEqual(ano *CreateExperimentTemplat
 	return true
 }
 
+func (p *CreateExperimentTemplateRequest) Field25DeepEqual(src *expt.VerificationConfig) bool {
+
+	if !p.VerificationConfig.DeepEqual(src) {
+		return false
+	}
+	return true
+}
 func (p *CreateExperimentTemplateRequest) Field1DeepEqual(src int64) bool {
 
 	if p.WorkspaceID != src {
@@ -29215,8 +30227,9 @@ func (p *UpdateExperimentTemplateMetaResponse) Field255DeepEqual(src *base.BaseR
 }
 
 type UpdateExperimentTemplateRequest struct {
-	WorkspaceID int64 `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
-	TemplateID  int64 `thrift:"template_id,2,required" frugal:"2,required,i64" json:"template_id" path:"template_id,required" `
+	VerificationConfig *expt.VerificationConfig `thrift:"verification_config,25,optional" frugal:"25,optional,expt.VerificationConfig" form:"verification_config" json:"verification_config,omitempty"`
+	WorkspaceID        int64                    `thrift:"workspace_id,1,required" frugal:"1,required,i64" json:"workspace_id" form:"workspace_id,required" `
+	TemplateID         int64                    `thrift:"template_id,2,required" frugal:"2,required,i64" json:"template_id" path:"template_id,required" `
 	// 模板结构，与 ExptTemplate 保持一致
 	// 注意：eval_set_id / target_id 不允许修改，仅允许调整版本与配置
 	Meta               *expt.ExptTemplateMeta `thrift:"meta,10,optional" frugal:"10,optional,expt.ExptTemplateMeta" form:"meta" json:"meta,omitempty"`
@@ -29242,6 +30255,18 @@ func NewUpdateExperimentTemplateRequest() *UpdateExperimentTemplateRequest {
 }
 
 func (p *UpdateExperimentTemplateRequest) InitDefault() {
+}
+
+var UpdateExperimentTemplateRequest_VerificationConfig_DEFAULT *expt.VerificationConfig
+
+func (p *UpdateExperimentTemplateRequest) GetVerificationConfig() (v *expt.VerificationConfig) {
+	if p == nil {
+		return
+	}
+	if !p.IsSetVerificationConfig() {
+		return UpdateExperimentTemplateRequest_VerificationConfig_DEFAULT
+	}
+	return p.VerificationConfig
 }
 
 func (p *UpdateExperimentTemplateRequest) GetWorkspaceID() (v int64) {
@@ -29389,6 +30414,9 @@ func (p *UpdateExperimentTemplateRequest) GetBase() (v *base.Base) {
 	}
 	return p.Base
 }
+func (p *UpdateExperimentTemplateRequest) SetVerificationConfig(val *expt.VerificationConfig) {
+	p.VerificationConfig = val
+}
 func (p *UpdateExperimentTemplateRequest) SetWorkspaceID(val int64) {
 	p.WorkspaceID = val
 }
@@ -29430,6 +30458,7 @@ func (p *UpdateExperimentTemplateRequest) SetBase(val *base.Base) {
 }
 
 var fieldIDToName_UpdateExperimentTemplateRequest = map[int16]string{
+	25:  "verification_config",
 	1:   "workspace_id",
 	2:   "template_id",
 	10:  "meta",
@@ -29443,6 +30472,10 @@ var fieldIDToName_UpdateExperimentTemplateRequest = map[int16]string{
 	30:  "expt_source",
 	40:  "notification_conf",
 	255: "Base",
+}
+
+func (p *UpdateExperimentTemplateRequest) IsSetVerificationConfig() bool {
+	return p.VerificationConfig != nil
 }
 
 func (p *UpdateExperimentTemplateRequest) IsSetMeta() bool {
@@ -29509,6 +30542,14 @@ func (p *UpdateExperimentTemplateRequest) Read(iprot thrift.TProtocol) (err erro
 		}
 
 		switch fieldId {
+		case 25:
+			if fieldTypeId == thrift.STRUCT {
+				if err = p.ReadField25(iprot); err != nil {
+					goto ReadFieldError
+				}
+			} else if err = iprot.Skip(fieldTypeId); err != nil {
+				goto SkipFieldError
+			}
 		case 1:
 			if fieldTypeId == thrift.I64 {
 				if err = p.ReadField1(iprot); err != nil {
@@ -29655,6 +30696,14 @@ RequiredFieldNotSetError:
 	return thrift.NewTProtocolExceptionWithType(thrift.INVALID_DATA, fmt.Errorf("required field %s is not set", fieldIDToName_UpdateExperimentTemplateRequest[fieldId]))
 }
 
+func (p *UpdateExperimentTemplateRequest) ReadField25(iprot thrift.TProtocol) error {
+	_field := expt.NewVerificationConfig()
+	if err := _field.Read(iprot); err != nil {
+		return err
+	}
+	p.VerificationConfig = _field
+	return nil
+}
 func (p *UpdateExperimentTemplateRequest) ReadField1(iprot thrift.TProtocol) error {
 
 	var _field int64
@@ -29781,6 +30830,10 @@ func (p *UpdateExperimentTemplateRequest) Write(oprot thrift.TProtocol) (err err
 		goto WriteStructBeginError
 	}
 	if p != nil {
+		if err = p.writeField25(oprot); err != nil {
+			fieldId = 25
+			goto WriteFieldError
+		}
 		if err = p.writeField1(oprot); err != nil {
 			fieldId = 1
 			goto WriteFieldError
@@ -29851,6 +30904,24 @@ WriteStructEndError:
 	return thrift.PrependError(fmt.Sprintf("%T write struct end error: ", p), err)
 }
 
+func (p *UpdateExperimentTemplateRequest) writeField25(oprot thrift.TProtocol) (err error) {
+	if p.IsSetVerificationConfig() {
+		if err = oprot.WriteFieldBegin("verification_config", thrift.STRUCT, 25); err != nil {
+			goto WriteFieldBeginError
+		}
+		if err := p.VerificationConfig.Write(oprot); err != nil {
+			return err
+		}
+		if err = oprot.WriteFieldEnd(); err != nil {
+			goto WriteFieldEndError
+		}
+	}
+	return nil
+WriteFieldBeginError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 25 begin error: ", p), err)
+WriteFieldEndError:
+	return thrift.PrependError(fmt.Sprintf("%T write field 25 end error: ", p), err)
+}
 func (p *UpdateExperimentTemplateRequest) writeField1(oprot thrift.TProtocol) (err error) {
 	if err = oprot.WriteFieldBegin("workspace_id", thrift.I64, 1); err != nil {
 		goto WriteFieldBeginError
@@ -30096,6 +31167,9 @@ func (p *UpdateExperimentTemplateRequest) DeepEqual(ano *UpdateExperimentTemplat
 	} else if p == nil || ano == nil {
 		return false
 	}
+	if !p.Field25DeepEqual(ano.VerificationConfig) {
+		return false
+	}
 	if !p.Field1DeepEqual(ano.WorkspaceID) {
 		return false
 	}
@@ -30138,6 +31212,13 @@ func (p *UpdateExperimentTemplateRequest) DeepEqual(ano *UpdateExperimentTemplat
 	return true
 }
 
+func (p *UpdateExperimentTemplateRequest) Field25DeepEqual(src *expt.VerificationConfig) bool {
+
+	if !p.VerificationConfig.DeepEqual(src) {
+		return false
+	}
+	return true
+}
 func (p *UpdateExperimentTemplateRequest) Field1DeepEqual(src int64) bool {
 
 	if p.WorkspaceID != src {

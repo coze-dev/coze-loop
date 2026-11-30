@@ -41,6 +41,8 @@ type ItemSnapshotFilter struct {
 	FloatMapFilters  []*FieldFilter
 	IntMapFilters    []*FieldFilter
 	StringMapFilters []*FieldFilter
+	// ItemKey 快照表物理列 dis.item_key（题目名称）的筛选条件，与 map 条件相互独立、AND 关系。
+	ItemKey *FieldFilter
 }
 
 type ExptTurnResultFilterMapCond struct {
@@ -74,6 +76,7 @@ type ExptTurnResultFilterQueryCond struct {
 	ItemIDs                 []*FieldFilter // 支持多组itemID筛选
 	ItemRunStatus           []*FieldFilter // 支持多组item状态筛选
 	TurnRunStatus           []*FieldFilter // 支持多组turn状态筛选
+	EvalSetIDs              []*FieldFilter // 支持多组评测集筛选
 	EvaluatorScoreCorrected *FieldFilter
 
 	CreatedDate      *time.Time
@@ -107,6 +110,14 @@ type IExptTurnResultFilterDAO interface {
 	Save(ctx context.Context, filter []*model.ExptTurnResultFilter) error
 	QueryItemIDStates(ctx context.Context, cond *ExptTurnResultFilterQueryCond) (map[string]int32, int64, error)
 	GetByExptIDItemIDs(ctx context.Context, spaceID, exptID, createdDate string, itemIDs []string) ([]*compare_model.ExptTurnResultFilter, error)
+}
+
+// IExptMaterializedFilterDAO is the complete OSS projection read used only by
+// final calibration. It leaves the existing asynchronous client contract intact.
+//
+//go:generate mockgen -destination=mocks/expt_materialized_filter.go -package=mocks . IExptMaterializedFilterDAO
+type IExptMaterializedFilterDAO interface {
+	GetMaterializedByExptIDItemIDs(context.Context, string, string, string, []string) ([]*model.ExptTurnResultFilter, error)
 }
 
 type exptTurnResultFilterDAOImpl struct {
@@ -227,6 +238,24 @@ func (d *exptTurnResultFilterDAOImpl) buildMainTableConditions(cond *ExptTurnRes
 	if cond.CreatedDate != nil {
 		*whereSQL += " AND etrf.created_date = ?"
 		*args = append(*args, cond.CreatedDate.Format(time.DateOnly))
+	}
+	// 多组评测集 filter：多评测集实验按评测集筛明细。主表 eval_set_id 已逐行回填，
+	// 无需下探快照表，也与 ItemSnapshotCondBySet 的 per-set 快照条件互不干扰。
+	for _, f := range cond.EvalSetIDs {
+		switch f.Op {
+		case "in", "IN":
+			*whereSQL += " AND etrf.eval_set_id IN ?"
+			*args = append(*args, f.Values)
+		case "=":
+			*whereSQL += " AND etrf.eval_set_id = ?"
+			*args = append(*args, f.Values[0])
+		case "!=":
+			*whereSQL += " AND etrf.eval_set_id != ?"
+			*args = append(*args, f.Values[0])
+		case "NOT IN":
+			*whereSQL += " AND etrf.eval_set_id NOT IN ?"
+			*args = append(*args, f.Values)
+		}
 	}
 	if cond.EvalSetVersionID != nil {
 		*whereSQL += " AND etrf.eval_set_version_id = ?"
@@ -517,6 +546,9 @@ func (d *exptTurnResultFilterDAOImpl) appendItemSnapshotFilters(f *ItemSnapshotF
 	if f == nil {
 		return
 	}
+	if f.ItemKey != nil {
+		d.appendItemSnapshotItemKeyCond(whereSQL, args, f.ItemKey)
+	}
 	for _, ff := range f.StringMapFilters {
 		d.appendItemSnapshotMapCond(whereSQL, args, "string_map", ff)
 	}
@@ -529,6 +561,16 @@ func (d *exptTurnResultFilterDAOImpl) appendItemSnapshotFilters(f *ItemSnapshotF
 	for _, ff := range f.BoolMapFilters {
 		d.appendItemSnapshotMapCond(whereSQL, args, "bool_map", ff)
 	}
+}
+
+// appendItemSnapshotItemKeyCond 题目名称走快照表物理列 dis.item_key，不做 map subkey 映射。
+// 只支持 LIKE + 单值（service 层已校验；这里对漏网的非法条件按未知 Op 的既有方式跳过，不拼谓词）。
+func (d *exptTurnResultFilterDAOImpl) appendItemSnapshotItemKeyCond(whereSQL *string, args *[]interface{}, f *FieldFilter) {
+	if f.Op != "LIKE" || len(f.Values) != 1 {
+		return
+	}
+	*whereSQL += " AND dis.item_key LIKE ?"
+	*args = append(*args, "%"+escapeSpecialChars(fmt.Sprintf("%v", f.Values[0]))+"%")
 }
 
 func (d *exptTurnResultFilterDAOImpl) appendItemSnapshotMapCond(whereSQL *string, args *[]interface{}, mapKey string, f *FieldFilter) {
@@ -656,7 +698,7 @@ func (d *exptTurnResultFilterDAOImpl) hasItemSnapshotFilters(f *ItemSnapshotFilt
 		return false
 	}
 	return len(f.BoolMapFilters) > 0 || len(f.FloatMapFilters) > 0 ||
-		len(f.IntMapFilters) > 0 || len(f.StringMapFilters) > 0
+		len(f.IntMapFilters) > 0 || len(f.StringMapFilters) > 0 || f.ItemKey != nil
 }
 
 // needJoinItemSnapshot 是否需要联快照表：单份条件或 per-set 任一组有条件都要 join。
@@ -843,4 +885,15 @@ func (d *exptTurnResultFilterDAOImpl) buildGetByExptIDItemIDsSQL(ctx context.Con
 	args := []interface{}{spaceID, exptID, createdDate, itemIDs}
 	logs.CtxInfo(ctx, "GetByExptID sql: %v, args: %v", sql, args)
 	return sql, args
+}
+
+// GetMaterializedByExptIDItemIDs reads every stored field and resolves older
+// ReplacingMergeTree rows before final calibration. Map key absence is retained.
+func (d *exptTurnResultFilterDAOImpl) GetMaterializedByExptIDItemIDs(ctx context.Context, space, expt, date string, ids []string) ([]*model.ExptTurnResultFilter, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var rows []*model.ExptTurnResultFilter
+	err := d.db.NewSession(ctx).Raw("SELECT etrf.* FROM "+getClickHouseDatabaseName()+".expt_turn_result_filter AS etrf FINAL WHERE etrf.space_id=? AND etrf.expt_id=? AND etrf.created_date=? AND etrf.item_id IN ?", space, expt, date, ids).Scan(&rows).Error
+	return rows, err
 }

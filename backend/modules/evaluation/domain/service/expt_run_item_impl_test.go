@@ -25,6 +25,8 @@ import (
 	"github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/repo"
 	repomocks "github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/repo/mocks"
 	servicemocks "github.com/coze-dev/coze-loop/backend/modules/evaluation/domain/service/mocks"
+	"github.com/coze-dev/coze-loop/backend/modules/evaluation/pkg/errno"
+	"github.com/coze-dev/coze-loop/backend/pkg/errorx"
 )
 
 type stubItemCompletePublisher struct {
@@ -403,22 +405,15 @@ func Test_ExptItemEvalCtxExecutor_CompleteSetItemRun(t *testing.T) {
 		assert.Contains(t, err.Error(), "mock updateitemrunlog error")
 	})
 
-	t.Run("ctx取消后仍落item失败状态", func(t *testing.T) {
+	t.Run("ctx取消后不落item失败状态", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-
-		mockConfiger.EXPECT().GetErrRetryConf(gomock.Any(), int64(4), gomock.Any()).AnyTimes().Return(&entity.RetryConf{IsInDebt: false})
-		mockItemResultRepo.EXPECT().UpdateItemRunLogIfNotTerminal(gomock.Any(), int64(1), int64(2), []int64{3}, gomock.Any(), int64(4)).
-			DoAndReturn(func(ctx context.Context, _, _ int64, _ []int64, ufields map[string]any, _ int64) error {
-				require.NoError(t, ctx.Err())
-				assert.Equal(t, int32(entity.ItemRunState_Fail), ufields["status"])
-				return nil
-			})
-		mockItemResultRepo.EXPECT().UpdateItemRunLog(gomock.Any(), int64(1), int64(2), []int64{3}, gomock.Any(), int64(4)).Return(nil)
-
+		mockItemResultRepo.EXPECT().UpdateItemRunLogIfNotTerminal(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		mockItemResultRepo.EXPECT().UpdateItemRunLog(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 		eiec := &entity.ExptItemEvalCtx{Event: &entity.ExptItemEvalEvent{ExptID: 1, ExptRunID: 2, EvalSetItemID: 3, SpaceID: 4, RetryTimes: 1}}
 		err := executor.CompleteItemRun(ctx, eiec, errors.New("target timeout"))
-		assert.NoError(t, err)
+		require.True(t, errno.NeedMQRetry(err))
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 
@@ -476,6 +471,7 @@ func Test_ExptItemEvalCtxExecutor_CompleteItemRun_NoItemCompletePublish(t *testi
 			}
 			wantFields := map[string]any{
 				"result_state": entity.ExptItemResultStateLogged,
+				"err_msg":      nil,
 				"status":       int32(entity.ItemRunState_Success),
 			}
 			if tt.evalErr != nil {
@@ -566,7 +562,7 @@ func Test_buildItemCompleteEventFromScheduler(t *testing.T) {
 				EvaluationSetID: datasetID,
 			}
 
-			ev := buildItemCompleteEventFromScheduler(spaceID, exptID, exptRunID, expt, item, evalSetItem, datasetVer)
+			ev := BuildItemCompleteEventFromScheduler(spaceID, exptID, exptRunID, expt, item, evalSetItem, datasetVer)
 
 			require.Equal(t, "2", ev.ExptID)
 			require.Equal(t, "3", ev.ExptRunID)
@@ -685,6 +681,7 @@ func Test_ExptItemEvalCtxExecutor_storeTurnRunResult(t *testing.T) {
 			require.Len(t, logs, 1)
 			assert.Equal(t, entity.TurnRunState_Fail, logs[0].Status)
 			assert.Contains(t, logs[0].ErrMsg, "evaluator result missing")
+
 			return nil
 		})
 
@@ -693,11 +690,10 @@ func Test_ExptItemEvalCtxExecutor_storeTurnRunResult(t *testing.T) {
 		assert.Error(t, result.GetEvalErr())
 	})
 
-	t.Run("ctx取消后仍落turn失败状态", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
+	t.Run("target成功后评估器调用错误沿用TurnOther错误码", func(t *testing.T) {
 		turnResultLog := &entity.ExptTurnResultRunLog{ID: 1, TurnID: 1}
+		var savedRunLog *entity.ExptTurnResultRunLog
+		targetStatus := entity.EvalTargetRunStatusSuccess
 		etec := &entity.ExptTurnEvalCtx{
 			Turn: &entity.Turn{ID: 1},
 			ExptItemEvalCtx: &entity.ExptItemEvalCtx{
@@ -707,21 +703,165 @@ func Test_ExptItemEvalCtxExecutor_storeTurnRunResult(t *testing.T) {
 				ExistItemEvalResult: &entity.ExptItemEvalResult{TurnResultRunLogs: map[int64]*entity.ExptTurnResultRunLog{1: turnResultLog}},
 			},
 		}
-		result := &entity.ExptTurnRunResult{EvalErr: errors.New("target timeout")}
+		result := &entity.ExptTurnRunResult{
+			TargetResult: &entity.EvalTargetRecord{ID: 10, Status: &targetStatus},
+			EvalErr:      errors.New("evaluator call failed"),
+		}
 
-		mockConfiger.EXPECT().GetErrCtrl(gomock.Any()).DoAndReturn(func(ctx context.Context) *entity.ExptErrCtrl {
-			require.NoError(t, ctx.Err())
-			return entity.DefaultExptErrCtrl()
-		})
-		mockTurnResultRepo.EXPECT().SaveTurnRunLogs(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, logs []*entity.ExptTurnResultRunLog) error {
-			require.NoError(t, ctx.Err())
+		mockConfiger.EXPECT().GetErrCtrl(gomock.Any()).Return(&entity.ExptErrCtrl{ResultErrConverts: []*entity.ResultErrConvert{{
+			MatchedText: "evaluator call failed", ToErrMsg: "evaluator temporarily unavailable",
+		}}})
+		mockTurnResultRepo.EXPECT().SaveTurnRunLogs(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, logs []*entity.ExptTurnResultRunLog) error {
 			require.Len(t, logs, 1)
+			assert.Equal(t, int64(10), logs[0].TargetResultID)
 			assert.Equal(t, entity.TurnRunState_Fail, logs[0].Status)
+			isTurnOther, errMsg := errno.ParseTurnOtherErr(errno.DeserializeErr([]byte(logs[0].ErrMsg)))
+			assert.True(t, isTurnOther)
+			assert.Equal(t, "evaluator temporarily unavailable", errMsg)
+			savedRunLog = logs[0]
 			return nil
 		})
 
-		err := executor.storeTurnRunResult(ctx, etec, result)
+		err := executor.storeTurnRunResult(context.Background(), etec, result)
 		assert.NoError(t, err)
+		require.NotNil(t, savedRunLog)
+		isTurnOther, resultErrMsg := errno.ParseTurnOtherErr(result.GetEvalErr())
+		assert.True(t, isTurnOther)
+		assert.Equal(t, "evaluator temporarily unavailable", resultErrMsg)
+		builder := &ExptResultBuilder{
+			ItemIDTurnID2TurnResultID: map[int64]map[int64]int64{2: {1: 1}},
+			turnResultDO: []*entity.ExptTurnResult{{
+				ID: 1, ExptRunID: savedRunLog.ExptRunID, ItemID: 2, TurnID: 1,
+				Status: int32(savedRunLog.Status), LogID: savedRunLog.LogID, ErrMsg: savedRunLog.ErrMsg,
+			}},
+		}
+		systemInfo := builder.getTurnSystemInfo(context.Background(), 2, 1)
+		require.NotNil(t, systemInfo.Error)
+		require.NotNil(t, systemInfo.Error.Detail)
+		assert.Equal(t, "evaluator temporarily unavailable", *systemInfo.Error.Detail)
+	})
+
+	t.Run("target成功后自定义评估器错误沿用TurnOther错误码并保留原始文案", func(t *testing.T) {
+		turnResultLog := &entity.ExptTurnResultRunLog{ID: 1, TurnID: 1}
+		targetStatus := entity.EvalTargetRunStatusSuccess
+		etec := &entity.ExptTurnEvalCtx{
+			Turn: &entity.Turn{ID: 1},
+			ExptItemEvalCtx: &entity.ExptItemEvalCtx{
+				Expt:                &entity.Experiment{ID: 1, SourceID: "src", SpaceID: 2},
+				Event:               &entity.ExptItemEvalEvent{ExptRunID: 3},
+				EvalSetItem:         &entity.EvaluationSetItem{ItemID: 2},
+				ExistItemEvalResult: &entity.ExptItemEvalResult{TurnResultRunLogs: map[int64]*entity.ExptTurnResultRunLog{1: turnResultLog}},
+			},
+		}
+		result := &entity.ExptTurnRunResult{
+			TargetResult: &entity.EvalTargetRecord{ID: 10, Status: &targetStatus},
+			EvalErr: errorx.NewByCode(
+				errno.CustomRPCEvaluatorRunFailedCode,
+				errorx.WithExtraMsg("custom rpc evaluator failed"),
+			),
+		}
+		mockTurnResultRepo.EXPECT().SaveTurnRunLogs(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, logs []*entity.ExptTurnResultRunLog) error {
+			require.Len(t, logs, 1)
+			isTurnOther, errMsg := errno.ParseTurnOtherErr(errno.DeserializeErr([]byte(logs[0].ErrMsg)))
+			assert.True(t, isTurnOther)
+			assert.Contains(t, errMsg, "custom rpc evaluator failed")
+			return nil
+		})
+
+		err := executor.storeTurnRunResult(context.Background(), etec, result)
+		assert.NoError(t, err)
+		isTurnOther, resultErrMsg := errno.ParseTurnOtherErr(result.GetEvalErr())
+		assert.True(t, isTurnOther)
+		assert.Contains(t, resultErrMsg, "custom rpc evaluator failed")
+	})
+
+	t.Run("已有失败评估器记录时保留原始错误优先级", func(t *testing.T) {
+		localTurnResultRepo := repomocks.NewMockIExptTurnResultRepo(ctrl)
+		localConfiger := configermocks.NewMockIConfiger(ctrl)
+		localExecutor := *executor
+		localExecutor.TurnResultRepo = localTurnResultRepo
+		localExecutor.Configer = localConfiger
+
+		turnResultLog := &entity.ExptTurnResultRunLog{ID: 1, TurnID: 1}
+		targetStatus := entity.EvalTargetRunStatusSuccess
+		etec := &entity.ExptTurnEvalCtx{
+			Turn: &entity.Turn{ID: 1},
+			ExptItemEvalCtx: &entity.ExptItemEvalCtx{
+				Expt:                &entity.Experiment{ID: 1, SourceID: "src", SpaceID: 2},
+				Event:               &entity.ExptItemEvalEvent{ExptRunID: 3},
+				EvalSetItem:         &entity.EvaluationSetItem{ItemID: 2},
+				ExistItemEvalResult: &entity.ExptItemEvalResult{TurnResultRunLogs: map[int64]*entity.ExptTurnResultRunLog{1: turnResultLog}},
+			},
+		}
+		result := &entity.ExptTurnRunResult{
+			TargetResult: &entity.EvalTargetRecord{ID: 10, Status: &targetStatus},
+			EvaluatorResults: []*entity.EvaluatorRecord{{
+				ID: 20, EvaluatorVersionID: 30,
+				EvaluatorOutputData: &entity.EvaluatorOutputData{EvaluatorRunError: &entity.EvaluatorRunError{
+					Code: 40, Message: "evaluator record failed",
+				}},
+			}},
+			EvalErr: errorx.NewByCode(
+				errno.CustomRPCEvaluatorRunFailedCode,
+				errorx.WithExtraMsg("evaluator orchestration failed"),
+			),
+		}
+		localConfiger.EXPECT().GetErrCtrl(gomock.Any()).Return(entity.DefaultExptErrCtrl()).AnyTimes()
+
+		localTurnResultRepo.EXPECT().SaveTurnRunLogs(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, logs []*entity.ExptTurnResultRunLog) error {
+			require.Len(t, logs, 1)
+			persistedErr := errno.DeserializeErr([]byte(logs[0].ErrMsg))
+			isTurnOther, errMsg := errno.ParseTurnOtherErr(persistedErr)
+			assert.True(t, isTurnOther)
+			assert.Contains(t, errMsg, "evaluator orchestration failed")
+			return nil
+		})
+
+		err := localExecutor.storeTurnRunResult(context.Background(), etec, result)
+		assert.NoError(t, err)
+		isTurnOther, errMsg := errno.ParseTurnOtherErr(result.GetEvalErr())
+		assert.True(t, isTurnOther)
+		assert.Contains(t, errMsg, "evaluator orchestration failed")
+	})
+
+	t.Run("target未成功且缺少对象错误详情时沿用TurnOther错误码", func(t *testing.T) {
+		turnResultLog := &entity.ExptTurnResultRunLog{ID: 1, TurnID: 1}
+		targetStatus := entity.EvalTargetRunStatusFail
+		etec := &entity.ExptTurnEvalCtx{
+			Turn: &entity.Turn{ID: 1},
+			ExptItemEvalCtx: &entity.ExptItemEvalCtx{
+				Expt:                &entity.Experiment{ID: 1, SourceID: "src", SpaceID: 2},
+				Event:               &entity.ExptItemEvalEvent{ExptRunID: 3},
+				EvalSetItem:         &entity.EvaluationSetItem{ItemID: 2},
+				ExistItemEvalResult: &entity.ExptItemEvalResult{TurnResultRunLogs: map[int64]*entity.ExptTurnResultRunLog{1: turnResultLog}},
+			},
+		}
+		result := &entity.ExptTurnRunResult{
+			TargetResult: &entity.EvalTargetRecord{ID: 10, Status: &targetStatus},
+			EvalErr:      errors.New("target failed without output error"),
+		}
+
+		mockConfiger.EXPECT().GetErrCtrl(gomock.Any()).Return(&entity.ExptErrCtrl{ResultErrConverts: []*entity.ResultErrConvert{{
+			MatchedText: "target failed", ToErrMsg: "target failed",
+		}}})
+		mockTurnResultRepo.EXPECT().SaveTurnRunLogs(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, logs []*entity.ExptTurnResultRunLog) error {
+			require.Len(t, logs, 1)
+			isTurnOther, _ := errno.ParseTurnOtherErr(errno.DeserializeErr([]byte(logs[0].ErrMsg)))
+			assert.True(t, isTurnOther)
+			return nil
+		})
+
+		err := executor.storeTurnRunResult(context.Background(), etec, result)
+		assert.NoError(t, err)
+	})
+
+	t.Run("ctx取消后不落turn失败状态", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		mockTurnResultRepo.EXPECT().SaveTurnRunLogs(gomock.Any(), gomock.Any()).Times(0)
+		err := executor.storeTurnRunResult(ctx, &entity.ExptTurnEvalCtx{}, &entity.ExptTurnRunResult{EvalErr: errors.New("target timeout")})
+		require.True(t, errno.NeedMQRetry(err))
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 
@@ -1174,7 +1314,7 @@ func Test_buildItemCompleteEvent(t *testing.T) {
 }
 
 // Test_buildItemCompleteEvent_LinkAB_Equivalence 钉死"发送内容与原链路A一致"契约:
-// 同一份输入, 原组装 buildItemCompleteEvent(链路A) 与 buildItemCompleteEventFromScheduler(链路B拆参)
+// 同一份输入, 原组装 buildItemCompleteEvent(链路A) 与 BuildItemCompleteEventFromScheduler(链路B拆参)
 // 必须产出完全相等的 ItemCompleteEvent。任一函数改动导致漂移, 此测试立即失败。
 func Test_buildItemCompleteEvent_LinkAB_Equivalence(t *testing.T) {
 	const (
@@ -1219,7 +1359,7 @@ func Test_buildItemCompleteEvent_LinkAB_Equivalence(t *testing.T) {
 
 	// 链路B: scheduler 拆参入口
 	item := &entity.ExptEvalItem{ExptID: exptID, ItemID: itemID, State: entity.ItemRunState_Success}
-	fromLinkB := buildItemCompleteEventFromScheduler(spaceID, exptID, exptRunID, expt, item, evalSetItem, datasetV)
+	fromLinkB := BuildItemCompleteEventFromScheduler(spaceID, exptID, exptRunID, expt, item, evalSetItem, datasetV)
 
 	require.Equal(t, fromLinkA, fromLinkB, "链路A与链路B的 item-complete 组装结果必须完全一致")
 }

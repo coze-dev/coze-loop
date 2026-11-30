@@ -76,6 +76,10 @@ func NewExptManager(
 	// centralGuard 额度闸。CompleteExpt 用它释放实验终态时仍未跑完的 item 预占。
 	// 开源部署注入 noop（Release 直接返回 nil）。
 	centralGuard component.ICentralReservationGuard,
+	manualRetryRepo repo.IExptManualRetryRepo,
+	evaluatorRecords EvaluatorRecordService,
+	currentRunWaker component.ICurrentRunSchedulerWaker,
+	manualRetryLocker ManualRetryLockerFactory,
 ) IExptManager {
 	return &ExptMangerImpl{
 		// tupleSvc:       tupleSvc,
@@ -111,10 +115,21 @@ func NewExptManager(
 		centralScopeProvider:        centralScopeProvider,
 		centralAdmissionPolicy:      centralAdmissionPolicy,
 		centralGuard:                centralGuard,
+		manualRetryRepo:             manualRetryRepo,
+		evaluatorRecords:            evaluatorRecords,
+		currentRunWaker:             currentRunWaker,
+		manualRetryLocker:           manualRetryLocker,
 	}
 }
 
+type ManualRetryLockerFactory func() lock.ILocker
+
 type ExptMangerImpl struct {
+	runFinishRepo     repo.IExptRunFinishRepo
+	manualRetryLocker ManualRetryLockerFactory
+	manualRetryRepo   repo.IExptManualRetryRepo
+	evaluatorRecords  EvaluatorRecordService
+	currentRunWaker   component.ICurrentRunSchedulerWaker
 	// tupleSvc       IExptTupleService
 	exptResultService           ExptResultService
 	exptAggrResultService       ExptAggrResultService
@@ -461,6 +476,9 @@ func (e *ExptMangerImpl) MDelete(ctx context.Context, exptIDs []int64, spaceID i
 		if expt == nil {
 			continue
 		}
+		if err := e.cancelSandboxBeforeDelete(ctx, expt, session); err != nil {
+			return err
+		}
 		e.releaseCentralQuotaForIncompleteItems(ctx, expt, nil, entity.ExptStatus_Terminated)
 	}
 
@@ -482,6 +500,27 @@ func (e *ExptMangerImpl) MDelete(ctx context.Context, exptIDs []int64, spaceID i
 	}
 
 	return nil
+}
+
+// Resolve existing cleanup references while deletion has not hidden the experiment.
+func (e *ExptMangerImpl) cancelSandboxBeforeDelete(ctx context.Context, expt *entity.Experiment, session *entity.Session) error {
+	if expt == nil || expt.LatestRunID <= 0 || (expt.TargetType != entity.EvalTargetTypeSandboxAgent && !expt.IsSandboxAgentTarget()) {
+		return nil
+	}
+	turns, err := e.exptResultService.GetIncompleteTurns(ctx, expt.ID, expt.SpaceID, session)
+	if err != nil {
+		return err
+	}
+	seen := make(map[int64]bool, len(turns))
+	items := make([]int64, 0, len(turns))
+	for _, turn := range turns {
+		if turn == nil || seen[turn.ItemID] {
+			continue
+		}
+		seen[turn.ItemID] = true
+		items = append(items, turn.ItemID)
+	}
+	return e.terminateSandboxExecutesForCancelledItems(ctx, expt.SpaceID, expt.TargetSpaceID, expt.ID, &expt.LatestRunID, items, true)
 }
 
 func (e *ExptMangerImpl) makeExptMutexLockKey(exptID int64) string {
@@ -1081,6 +1120,9 @@ func (e *ExptMangerImpl) authorizeSharedResource(
 }
 
 func (e *ExptMangerImpl) CreateExpt(ctx context.Context, req *entity.CreateExptParam, session *entity.Session) (*entity.Experiment, error) {
+	if err := req.PrepareVerificationTarget(); err != nil {
+		return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg(err.Error()))
+	}
 	if req.ExptType == entity.ExptType_Online && req.CreateEvalTargetParam != nil {
 		et := gptr.Indirect(req.CreateEvalTargetParam.EvalTargetType)
 		srcID := ""
@@ -1579,6 +1621,9 @@ func (e *ExptMangerImpl) CreateExpt(ctx context.Context, req *entity.CreateExptP
 		}
 	}
 
+	if err := do.EvalConf.NormalizeVerificationConfig(do.Target); err != nil {
+		return nil, errorx.NewByCode(errno.CommonInvalidParamCode, errorx.WithExtraMsg(err.Error()))
+	}
 	err = e.CheckRun(ctx, do, req.WorkspaceID, session, entity.WithCheckBenefit())
 	if err != nil {
 		return nil, err
@@ -1638,7 +1683,12 @@ func (e *ExptMangerImpl) InjectExptConfTimeRange(ctx context.Context, exptID int
 		ex.EvalConf = &entity.EvaluationConfiguration{}
 	}
 	ex.EvalConf.TimeRange = timeRange
-	if err := e.exptRepo.Update(ctx, ex); err != nil {
+	bytes, err := json.Marshal(ex.EvalConf)
+	if err != nil {
+		logs.CtxError(ctx, "[InjectExptConfTimeRange] marshal eval conf fail, expt_id: %d, err: %v", exptID, err)
+		return
+	}
+	if err := e.exptRepo.UpdateFields(ctx, exptID, map[string]any{"eval_conf": &bytes}); err != nil {
 		logs.CtxError(ctx, "[InjectExptConfTimeRange] update expt fail, expt_id: %d, err: %v", exptID, err)
 	}
 }
@@ -1836,6 +1886,9 @@ func (e *ExptMangerImpl) Delete(ctx context.Context, exptID, spaceID int64, sess
 	// ★ 与 MDelete 同理：软删前必须归还中心调度额度，且必须在删除之前。
 	// 完整论证见 MDelete 里那段注释（三条独立原因 + 为什么顺序不能反）。
 	// 两个删除入口都要改 —— 只改一个等于留一半泄漏。
+	if err := e.cancelSandboxBeforeDelete(ctx, expt, session); err != nil {
+		return err
+	}
 	e.releaseCentralQuotaForIncompleteItems(ctx, expt, nil, entity.ExptStatus_Terminated)
 
 	// 删除实验

@@ -709,7 +709,7 @@ func (o *OpenAPIApplication) SearchTraceTreeOApi(ctx context.Context, req *opena
 	}()
 
 	if req != nil && req.GetStartTime() == 0 && req.GetEndTime() == 0 && o.timeRange != nil {
-		st, et := o.timeRange.GetTimeRange(ctx, strconv.FormatInt(req.GetWorkspaceID(), 10), "", req.GetTraceID(), 1000*60*60*24)
+		st, et := o.timeRange.GetTimeRange(ctx, strconv.FormatInt(req.GetWorkspaceID(), 10), req.GetLogid(), req.GetTraceID(), 1000*60*60*24)
 		if st != nil && et != nil {
 			req.StartTime = st
 			req.EndTime = et
@@ -748,7 +748,7 @@ func (o *OpenAPIApplication) SearchTraceTreeOApi(ctx context.Context, req *opena
 		logs.CtxInfo(ctx, "SearchTrace successfully, spans count %d", len(sResp.Spans))
 	}
 
-	return &openapi.SearchTraceTreeOApiResponse{
+	resp := &openapi.SearchTraceTreeOApiResponse{
 		Data: &openapi.SearchTraceOApiData{
 			Spans: tconv.SpanListDO2DTO(sResp.Spans, nil, nil, nil, nil, false),
 			TracesAdvanceInfo: &trace.TraceAdvanceInfo{
@@ -758,16 +758,23 @@ func (o *OpenAPIApplication) SearchTraceTreeOApi(ctx context.Context, req *opena
 				},
 			},
 		},
-	}, nil
+	}
+	if req.PageSize != nil || req.PageToken != nil {
+		resp.Data.NextPageToken = &sResp.NextPageToken
+		resp.Data.HasMore = &sResp.HasMore
+	}
+	return resp, nil
 }
 
 func (o *OpenAPIApplication) validateSearchTraceTreeOApiReq(ctx context.Context, req *openapi.SearchTraceTreeOApiRequest) error {
 	if req == nil {
 		return errorx.NewByCode(obErrorx.CommercialCommonInvalidParamCodeCode, errorx.WithExtraMsg("no request provided"))
-	} else if req.GetTraceID() == "" {
+	} else if req.GetTraceID() == "" && req.GetLogid() == "" {
 		return errorx.NewByCode(obErrorx.CommercialCommonInvalidParamCodeCode, errorx.WithExtraMsg("at least need trace_id or log_id"))
 	} else if req.Limit > MaxTraceTreeLength || req.Limit < 0 {
 		return errorx.NewByCode(obErrorx.CommercialCommonInvalidParamCodeCode, errorx.WithExtraMsg("invalid limit"))
+	} else if req.PageSize != nil && (req.GetPageSize() < 0 || req.GetPageSize() > MaxTraceTreeLength) {
+		return errorx.NewByCode(obErrorx.CommercialCommonInvalidParamCodeCode, errorx.WithExtraMsg("invalid page_size"))
 	}
 	v := utils.DateValidator{
 		Start:        req.GetStartTime(),
@@ -794,11 +801,21 @@ func (o *OpenAPIApplication) buildSearchTraceTreeOApiReq(ctx context.Context, re
 		ThirdPartyWorkspaceID: o.workspace.GetThirdPartyQueryWorkSpaceID(ctx, req.GetWorkspaceID()),
 		Tenants:               o.tenant.GetOAPIQueryTenants(ctx, platformType),
 		TraceID:               req.GetTraceID(),
+		LogID:                 req.GetLogid(),
 		StartTime:             req.GetStartTime(),
 		EndTime:               req.GetEndTime(),
 		Limit:                 req.GetLimit(),
 		PlatformType:          platformType,
 		WithDetail:            false,
+		PageToken:             req.GetPageToken(),
+	}
+	if req.PageSize != nil {
+		ret.Limit = req.GetPageSize()
+		if ret.Limit == 0 {
+			ret.Limit = 10
+		}
+	} else if req.PageToken != nil && ret.Limit == 0 {
+		ret.Limit = 10
 	}
 
 	if len(ret.Tenants) == 0 {
@@ -1222,9 +1239,10 @@ func (o *OpenAPIApplication) ListTrajectoryOApi(ctx context.Context, req *openap
 	}
 
 	resp, err := o.traceService.ListTrajectory(ctx, &service.ListTrajectoryRequest{
-		WorkspaceID: req.GetWorkspaceID(),
-		TraceIds:    req.GetTraceIds(),
-		StartTime:   startTime,
+		WorkspaceID:  req.GetWorkspaceID(),
+		TraceIds:     req.GetTraceIds(),
+		StartTime:    startTime,
+		PlatformType: loop_span.PlatformType(req.GetPlatformType()),
 	})
 	if err != nil {
 		return nil, err

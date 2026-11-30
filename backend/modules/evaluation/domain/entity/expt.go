@@ -5,6 +5,7 @@ package entity
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"fmt"
 	"regexp"
 	"time"
@@ -353,12 +354,16 @@ func (e *ExptEvaluatorVersionRef) String() string {
 }
 
 type EvaluationConfiguration struct {
+	VerificationConfig      *VerificationConfig `json:"verification_config,omitempty"`
 	ConnectorConf           Connector
 	ItemConcurNum           *int
 	ItemRetryNum            *int
 	TimeRange               *TaskTimeRangeDO `json:"time_range,omitempty"`
 	EnableExtractTrajectory *bool
 	Ext                     map[string]string
+
+	// RunnerEnvs 沙箱运行环境变量；value 由商业层加密后写入，开源仓只做存储与回显。
+	RunnerEnvs map[string]string `json:"runner_envs,omitempty"`
 
 	// ★ 新增: 多评测集配置 (MultiSetConfig 路径权威源)
 	// 创建期序列化进 experiment.eval_conf; 调度期反序列化读取
@@ -703,8 +708,9 @@ type FixedQuery struct {
 	//
 	// **给 FixedQuery 加字段时必须同步 runtime 的 testcase.FixedQuery** —— 这条链上
 	// 平台是生产端、runtime 是消费端, 少一个字段就是又一次静默空跑。
-	ComplexQuery *ComplexQuery          `json:"complex_query,omitempty"`
-	Evaluators   map[string]interface{} `json:"evaluators,omitempty"`
+	ComplexQuery  *ComplexQuery          `json:"complex_query,omitempty"`
+	Evaluators    map[string]interface{} `json:"evaluators,omitempty"`
+	EvaluatorConf stdjson.RawMessage     `json:"evaluator_conf,omitempty"`
 }
 
 // ComplexQuery 结构化 query: 有序的 text/file 内容块序列。
@@ -962,8 +968,10 @@ type InvokeExptReq struct {
 }
 
 type ExptRunLogItems struct {
-	ItemIDs  []int64
-	CreateAt *int64
+	ItemIDs            []int64
+	CreateAt           *int64
+	ManualRetryReceipt *ManualRetryReceipt `json:"manual_retry_receipt,omitempty"`
+	unknownFields      map[string]stdjson.RawMessage
 }
 
 // =====================================================================================
