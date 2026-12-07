@@ -51,12 +51,12 @@ expt_aggr_calculate_event_rmq:
   consume_timeout: 30m
 expt_online_eval_result_rmq:
   addr: 'cozeloop-namesrv:9876'
-  topic: 'expt_online_eval_result_event'
+  topic: 'cozeloop_evaluation_online_expt_eval_result'
   consumer_group: 'online_eval_result_local_test_cg'
   producer_group: 'online_eval_result_local_test_pg'
 evaluator_record_correction_rmq:
   addr: 'cozeloop-namesrv:9876'
-  topic: 'evaluator_record_correction_event'
+  topic: 'cozeloop_evaluation_correction_evaluator_result'
   consumer_group: 'evaluator_record_correction_local_test_cg'
   producer_group: 'evaluator_record_correction_local_test_pg'
   consume_timeout: 10m
