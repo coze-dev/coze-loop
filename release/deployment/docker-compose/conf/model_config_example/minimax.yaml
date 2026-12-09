@@ -1,0 +1,35 @@
+# Append this entry under models in model_config.yaml and choose a unique ID.
+- id: 2
+  name: "MiniMax-M4"
+  frame: "eino"
+  protocol: "minimax"
+  protocol_config:
+    api_key: "" # Set your MiniMax API key.
+    model: "MiniMax-M4"
+    # For a mainland China key, use https://api.minimaxi.com/v1.
+    base_url: "https://api.minimax.io/v1"
+  ability:
+    max_context_tokens: 1000000
+    max_output_tokens: 262144
+    multi_modal: true
+    ability_multi_modal:
+      image: true
+      ability_image:
+        url_enabled: true
+        binary_enabled: true
+        max_image_size: 10
+        max_image_count: 200
+  # This example is for text and image prompts. Evaluators require tool calling.
+  scenario_configs:
+    evaluator:
+      scenario: "evaluator"
+      unavailable: true
+  param_config:
+    param_schemas:
+      - name: "max_tokens"
+        label: "max_tokens"
+        desc: "Maximum generated tokens, including thinking tokens."
+        type: "int"
+        min: "1"
+        max: "262144"
+        default_value: "4096"
