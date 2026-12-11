@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConvertToModelInput(t *testing.T) {
@@ -402,6 +403,36 @@ func TestConvertToModelOutput(t *testing.T) {
 	}
 }
 
+func TestConvertToModelMultimodalParts(t *testing.T) {
+	const retainedParts = `
+		{"type":"uri","modality":"image","uri":"https://example.invalid/photo.png","width":32},
+		{"type":"uri","modality":"audio","uri":"https://example.invalid/clip.wav","mime_type":"audio/wav"},
+		{"type":"blob","modality":"audio","content":"YWJj","duration_ms":10},
+		{"type":"file","modality":"document","file_id":"sample-file","filename":"sample.pdf"},
+		{"type":"custom","message_content":{"labels":["a",null],"enabled":true}}`
+	const source = `[{"type":"text","content":"before"},` + retainedParts + `,{"type":"text","content":"after"}]`
+	const want = `[{"type":"text","text":"before"},` + retainedParts + `,{"type":"text","text":"after"}]`
+	var sourceParts, wantParts []any
+	require.NoError(t, json.Unmarshal([]byte(source), &sourceParts))
+	require.NoError(t, json.Unmarshal([]byte(want), &wantParts))
+
+	t.Run("input", func(t *testing.T) {
+		got, err := ConvertToModelInput([]any{map[string]any{"role": "user", "parts": sourceParts}})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"messages": []any{map[string]any{"role": "user", "parts": wantParts}},
+		}, got)
+	})
+
+	t.Run("output", func(t *testing.T) {
+		got, err := ConvertToModelOutput([]any{map[string]any{"role": "assistant", "parts": sourceParts}})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "parts": wantParts}}},
+		}, got)
+	})
+}
+
 func TestAddTools2ModelInput(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -712,6 +743,23 @@ func TestConvertModelMsg(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name: "reasoning and image_url parts",
+			msg: map[string]any{
+				"role": "assistant",
+				"parts": []any{
+					map[string]any{"type": "reasoning", "content": "summary"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.invalid/photo.png"}},
+				},
+			},
+			expected: []map[string]any{{
+				"role":              "assistant",
+				"reasoning_content": "summary",
+				"parts": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.invalid/photo.png"}},
+				},
+			}},
 		},
 		{
 			name: "message with empty contents",

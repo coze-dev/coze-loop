@@ -89,9 +89,9 @@ func convertModelMsg(msg map[string]interface{}) []map[string]interface{} {
 		toolCalls := make([]interface{}, 0)
 		for _, content := range contents {
 			if mc, ok := content.(map[string]interface{}); ok {
-				mcContent, ok := mc["message_content"].(map[string]interface{})
-				if !ok {
-					mcContent = mc // maybe no message_content key, it has been a raw message
+				mcContent := mc
+				if wrapped, ok := mc["message_content"].(map[string]interface{}); ok && mc["type"] == nil {
+					mcContent = wrapped
 				}
 				typ, _ := mcContent["type"]
 				text, _ := mcContent["text"]
@@ -99,13 +99,12 @@ func convertModelMsg(msg map[string]interface{}) []map[string]interface{} {
 					text, _ = mcContent["content"]
 				}
 				image, _ := mcContent["image_url"]
-				part := map[string]interface{}{}
+				var part map[string]interface{}
 				switch typ {
 				case string(TextLiteral):
-					part["type"] = string(ModelMessagePartTypeText)
-					part["text"] = text
+					part = map[string]interface{}{"type": string(ModelMessagePartTypeText), "text": text}
 				case string(ImageLiteral), string(ImageUrlLiteral):
-					part["type"] = string(ModelMessagePartTypeImage)
+					part = map[string]interface{}{"type": string(ModelMessagePartTypeImage)}
 					imageMap, ok := image.(map[string]interface{})
 					if ok {
 						url, _ := imageMap["url"]
@@ -113,7 +112,6 @@ func convertModelMsg(msg map[string]interface{}) []map[string]interface{} {
 					}
 				case string(ReasoningLiteral):
 					modelMsg["reasoning_content"] = text
-					part = nil
 				case string(ToolCallLiteral):
 					toolCallId, _ := mcContent["id"]
 					toolCallName, _ := mcContent["name"]
@@ -127,7 +125,6 @@ func convertModelMsg(msg map[string]interface{}) []map[string]interface{} {
 						},
 					}
 					toolCalls = append(toolCalls, modelCall)
-					part = nil
 				case string(ToolCallResponseLiteral):
 					toolCallId, _ := mcContent["id"]
 					toolCallResult, _ := mcContent["response"]
@@ -138,8 +135,9 @@ func convertModelMsg(msg map[string]interface{}) []map[string]interface{} {
 						"content":      toolCallResult,
 						"tool_call_id": toolCallId,
 					})
-					part = nil
 				default:
+					// Preserve GenAI media and unknown part types, including extension fields.
+					part = mcContent
 				}
 				if part != nil {
 					parts = append(parts, part)

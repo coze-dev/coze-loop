@@ -135,6 +135,29 @@ func TestOtelSpanConvertToSendSpan(t *testing.T) {
 	}
 }
 
+func TestOtelSpanConvertToSendSpanGenAIJSONMessages(t *testing.T) {
+	const parts = `[
+		{"type":"text","content":"describe"},
+		{"type":"uri","modality":"image","uri":"https://example.invalid/photo.png"}
+	]`
+	span := createTestResourceScopeSpanWithAttributes("chat", "1", "2", map[string]*AnyValue{
+		"gen_ai.input.messages": {Value: &AnyValue_StringValue{
+			StringValue: `[{"role":"user","parts":` + parts + `}]`,
+		}},
+		"gen_ai.output.messages": {Value: &AnyValue_StringValue{
+			StringValue: `[{"role":"assistant","finish_reason":"stop","parts":` + parts + `}]`,
+		}},
+	})
+
+	result := OtelSpanConvertToSendSpan(context.Background(), "test", span)
+	const wantParts = `[
+		{"type":"text","text":"describe"},
+		{"type":"uri","modality":"image","uri":"https://example.invalid/photo.png"}
+	]`
+	assert.JSONEq(t, `{"messages":[{"role":"user","parts":`+wantParts+`}]}`, result.Input)
+	assert.JSONEq(t, `{"choices":[{"message":{"role":"assistant","parts":`+wantParts+`}}]}`, result.Output)
+}
+
 func TestSpanTypeMapping(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -190,7 +213,7 @@ func TestSpanTypeMapping(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := spanTypeMapping(tt.spanType)
+			result := spanTypeMapping(tt.spanType, "")
 			assert.Equal(t, tt.expected, result)
 		})
 	}
