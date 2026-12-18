@@ -183,6 +183,12 @@ services:
     profiles: [ "minio" ]
     container_name: "coze-loop-minio"
     image: "${COZE_LOOP_OSS_IMAGE_REGISTRY}/${COZE_LOOP_OSS_IMAGE_REPOSITORY}/${COZE_LOOP_OSS_IMAGE_NAME}:${COZE_LOOP_OSS_IMAGE_TAG}"
+    build:
+      context: ./minio
+      dockerfile: Dockerfile
+    # Never try to pull this image: it is built from source locally
+    # because upstream no longer publishes it (see #729).
+    pull_policy: build
     restart: always
     networks:
       - coze-loop-network
