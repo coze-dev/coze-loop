@@ -1,0 +1,12 @@
+name: Check pinned images
+on:
+  schedule:
+    - cron: "0 3 * * 1" # weekly, Monday 03:00 UTC
+  workflow_dispatch:
+jobs:
+  check-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pinned Docker images are resolvable
+        run: bash release/deployment/check-images.sh
