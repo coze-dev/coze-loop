@@ -189,6 +189,21 @@ func TestConvertToModelInput(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "tool results keep their IDs when replies arrive out of order",
+			input: []interface{}{
+				map[string]interface{}{"message": map[string]interface{}{
+					"role": "tool", "content": "OK", "tool_call_id": "call_b",
+				}},
+				map[string]interface{}{"message": map[string]interface{}{
+					"role": "tool", "content": "OK", "tool_call_id": "call_a",
+				}},
+			},
+			expected: map[string]interface{}{"messages": []interface{}{
+				map[string]interface{}{"role": "tool", "content": "OK", "tool_call_id": "call_b"},
+				map[string]interface{}{"role": "tool", "content": "OK", "tool_call_id": "call_a"},
+			}},
+		},
+		{
 			name: "multiple tool_call_responses in one message are split",
 			input: []interface{}{
 				map[string]interface{}{

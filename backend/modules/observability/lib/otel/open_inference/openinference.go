@@ -64,6 +64,10 @@ func convertModelMsg(msg map[string]interface{}) []map[string]interface{} {
 		"role": msg["role"],
 	}
 
+	if id, ok := msg["tool_call_id"].(string); ok {
+		modelMsg["tool_call_id"] = id
+	}
+
 	// content
 	if content, ok := msg["content"].(string); ok {
 		modelMsg["content"] = content
