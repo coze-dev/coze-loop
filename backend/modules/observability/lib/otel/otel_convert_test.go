@@ -1527,6 +1527,39 @@ func TestAggregateTrimPrefixAttributes(t *testing.T) {
 	}
 }
 
+func TestNativeGenAIMessages(t *testing.T) {
+	const payload = `{"arrayValue":{"values":[{"kvlistValue":{"values":[
+		{"key":"role","value":{"stringValue":"assistant"}},
+		{"key":"parts","value":{"arrayValue":{"values":[{"kvlistValue":{"values":[
+			{"key":"type","value":{"stringValue":"text"}},
+			{"key":"content","value":{"stringValue":"hello"}}
+		]}}]}}}
+	]}}]}}`
+	var native AnyValue
+	if err := json.Unmarshal([]byte(payload), &native); err != nil {
+		t.Fatal(err)
+	}
+	encoded := &AnyValue{Value: &AnyValue_StringValue{
+		StringValue: `[{"role":"assistant","parts":[{"type":"text","content":"hello"}]}]`,
+	}}
+	for _, tc := range []struct{ key, field string }{
+		{"gen_ai.input.messages", tracespec.Input},
+		{"gen_ai.output.messages", tracespec.Output},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			convert := func(value *AnyValue) string {
+				attrs := map[string]*AnyValue{tc.key: value}
+				return processAttributePrefix(context.Background(), tc.field, FieldConfMap[tc.field], attrs)
+			}
+			want := convert(encoded)
+			assert.Contains(t, want, "hello")
+			assert.JSONEq(t, want, convert(&native))
+		})
+	}
+	other := map[string]*AnyValue{"metadata": &native}
+	assert.Equal(t, native.GetCorrectTypeValue(), aggregateAttributesByPrefix(other, "metadata"))
+}
+
 func TestProcessAttributePrefix(t *testing.T) {
 	ctx := context.Background()
 

@@ -727,6 +727,13 @@ func processAttributePrefix(ctx context.Context, fieldKey string, conf FieldConf
 }
 
 func aggregateAttributesByPrefix(attributeMap map[string]*AnyValue, attributePrefixKey string) interface{} {
+	switch attributePrefixKey {
+	case string(semconv.GenAIInputMessagesKey), string(semconv.GenAIOutputMessagesKey):
+		if value := attributeMap[attributePrefixKey]; value != nil && value.IsArrayValue() {
+			return genAIMessageValue(value)
+		}
+	}
+
 	var srcAttrAggrRes interface{}
 	samePrefixAttributesMap := getSamePrefixAttributesMap(attributeMap, attributePrefixKey)
 	if len(samePrefixAttributesMap) > 0 {
@@ -734,6 +741,38 @@ func aggregateAttributesByPrefix(attributeMap map[string]*AnyValue, attributePre
 	}
 
 	return srcAttrAggrRes
+}
+
+// Native OTLP messages use a KeyValueList for each message and part. Decode
+// these as objects, matching the JSON representation accepted by the converter.
+func genAIMessageValue(value *AnyValue) interface{} {
+	if value == nil {
+		return nil
+	}
+	switch v := value.Value.(type) {
+	case *AnyValue_ArrayValue:
+		if v.ArrayValue == nil {
+			return nil
+		}
+		items := make([]interface{}, len(v.ArrayValue.Values))
+		for i, item := range v.ArrayValue.Values {
+			items[i] = genAIMessageValue(item)
+		}
+		return items
+	case *AnyValue_KvlistValue:
+		if v.KvlistValue == nil {
+			return nil
+		}
+		fields := make(map[string]interface{}, len(v.KvlistValue.Values))
+		for _, field := range v.KvlistValue.Values {
+			if field != nil {
+				fields[field.Key] = genAIMessageValue(field.Value)
+			}
+		}
+		return fields
+	default:
+		return value.GetCorrectTypeValue()
+	}
 }
 
 func processEvent(ctx context.Context, fieldKey string, conf FieldConf, events []*SpanEvent, attributeMap map[string]*AnyValue) string {
